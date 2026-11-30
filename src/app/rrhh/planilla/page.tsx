@@ -116,6 +116,21 @@ type PlanillaRow = {
   observaciones: string
 }
 
+type CuotaPrestamoParcial = {
+  cuota_id: number
+  empleado_id: number
+  saldo_disponible: number
+  abonar: number
+  origen_fecha_inicio: string | null
+}
+
+type PropuestaGuardada = {
+  ficha_id: number
+  empleado_id: number
+  cuota_id: number
+  monto_propuesto: number
+}
+
 type Parametros = {
   horasDia: number
   multiplicadorHoraExtra: number
@@ -302,6 +317,8 @@ export default function RrhhPlanillaPage() {
   const [periodo, setPeriodo] = useState<Periodo | null>(null)
   const [filas, setFilas] = useState<PlanillaRow[]>([])
   const [parametros, setParametros] = useState<Parametros>(defaultParametros)
+  const [cuotasPrestamoPorEmpleado, setCuotasPrestamoPorEmpleado] =
+    useState<Record<number, CuotaPrestamoParcial[]>>({})
 
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -506,7 +523,7 @@ export default function RrhhPlanillaPage() {
   const cargarCuotasAuto = async (empleadosList: Empleado[]) => {
     const prestamos = new Map<number, number>()
     const ventas = new Map<number, number>()
-    if (empleadosList.length === 0) return { prestamos, ventas, atrasadas: 0 }
+    if (empleadosList.length === 0) return { prestamos, ventas, atrasadas: 0, cuotas: [] as CuotaPrestamoParcial[] }
 
     const { data, error } = await supabase.rpc('rrhh_cuotas_auto_elegibles', {
       p_anio: Number(anio),
@@ -517,6 +534,7 @@ export default function RrhhPlanillaPage() {
 
     const ids = new Set(empleadosList.map(e => e.id))
     let atrasadas = 0
+    const cuotas: CuotaPrestamoParcial[] = []
     for (const cuota of (data || []) as Array<{
       empleado_id: number; tipo: string; cuota_id: number;
       monto: number; periodo_origen_id: number | null;
@@ -531,6 +549,13 @@ export default function RrhhPlanillaPage() {
       if (monto <= 0) throw new Error(`Cuota ${cuota.tipo} #${cuota.cuota_id} sin importe válido.`)
       if (cuota.origen_fecha_inicio < fechas.fechaInicio) atrasadas++
       if (cuota.tipo === 'PRESTAMO') {
+        cuotas.push({
+          cuota_id: Number(cuota.cuota_id),
+          empleado_id: id,
+          saldo_disponible: round2(monto),
+          abonar: round2(monto),
+          origen_fecha_inicio: cuota.origen_fecha_inicio,
+        })
         prestamos.set(id, round2((prestamos.get(id) || 0) + monto))
       } else if (cuota.tipo === 'VENTA_EMPLEADO') {
         ventas.set(id, round2((ventas.get(id) || 0) + monto))
@@ -538,7 +563,7 @@ export default function RrhhPlanillaPage() {
         throw new Error(`Tipo de cuota no reconocido: ${cuota.tipo}`)
       }
     }
-    return { prestamos, ventas, atrasadas }
+    return { prestamos, ventas, atrasadas, cuotas }
   }
 
   const crearFilaInicial = (
@@ -620,6 +645,11 @@ export default function RrhhPlanillaPage() {
     const saldoMap = await cargarSaldosCliente(empleadosDelPeriodo)
     const anticiposMap = await cargarAnticipos(empleadosDelPeriodo)
     const cuotasAuto = await cargarCuotasAuto(empleadosDelPeriodo)
+    const porEmpleado: Record<number, CuotaPrestamoParcial[]> = {}
+    cuotasAuto.cuotas.forEach((c) => {
+      porEmpleado[c.empleado_id] = [...(porEmpleado[c.empleado_id] || []), c]
+    })
+    setCuotasPrestamoPorEmpleado(porEmpleado)
     const prestamosMap = cuotasAuto.prestamos
     const ventasCuotasMap = cuotasAuto.ventas
 
@@ -643,6 +673,7 @@ export default function RrhhPlanillaPage() {
     setPeriodoCargado('')
     setFilas([])
     setDirtyIds([])
+    setCuotasPrestamoPorEmpleado({})
 
     try {
       const { empleadosList, parametrosActuales } = await cargarCatalogos()
@@ -689,6 +720,31 @@ export default function RrhhPlanillaPage() {
 
       const saldoMap = await cargarSaldosCliente(empleadosDelPeriodo)
       const cuotasAuto = await cargarCuotasAuto(empleadosDelPeriodo)
+      const { data: propuestasData, error: propuestasError } = await supabase.rpc(
+        'rrhh_listar_propuestas_periodo',
+        { p_anio: Number(anio), p_mes: Number(mes), p_quincena: Number(quincena) }
+      )
+      if (propuestasError) {
+        throw new Error(`Error cargando propuestas de préstamos: ${propuestasError.message}`)
+      }
+      const propuestasGuardadas = new Map<string, number>()
+      ;((propuestasData || []) as PropuestaGuardada[]).forEach((p) => {
+        propuestasGuardadas.set(`${Number(p.empleado_id)}:${Number(p.cuota_id)}`, toNum(p.monto_propuesto))
+      })
+      const porEmpleado: Record<number, CuotaPrestamoParcial[]> = {}
+      cuotasAuto.cuotas.forEach((cuota) => {
+        const key = `${cuota.empleado_id}:${cuota.cuota_id}`
+        const abonar = propuestasGuardadas.has(key)
+          ? propuestasGuardadas.get(key)!
+          : cuota.saldo_disponible
+        const actual = { ...cuota, abonar }
+        porEmpleado[cuota.empleado_id] = [...(porEmpleado[cuota.empleado_id] || []), actual]
+      })
+      setCuotasPrestamoPorEmpleado(porEmpleado)
+      const prestamoPropuestoPorEmpleado = new Map<number, number>()
+      Object.entries(porEmpleado).forEach(([id, cuotas]) => {
+        prestamoPropuestoPorEmpleado.set(Number(id), round2(cuotas.reduce((s, c) => s + c.abonar, 0)))
+      })
       const empMap = new Map(empleadosDelPeriodo.map((e) => [e.id, e]))
       const fichasParaActualizar: number[] = []
       const guardadasEmpleadoIds = new Set(
@@ -707,7 +763,7 @@ export default function RrhhPlanillaPage() {
           // Los valores PAGADOS son una fotografía histórica, nunca recalculamos esos registros.
           // En borradores pendientes, detectar arrastre de cuotas vencidas y exigir guardar
           // antes de confirmar el salario. Los demás componentes del borrador se conservan.
-          const autoPrestamos = cuotasAuto.prestamos.get(g.empleado_id) || 0
+          const autoPrestamos = prestamoPropuestoPorEmpleado.get(g.empleado_id) || 0
           const autoVentas = cuotasAuto.ventas.get(g.empleado_id) || 0
           const requiereActualizacion = g.estado === 'PENDIENTE' && (
             Math.abs(toNum(g.prestamos) - autoPrestamos) >= 0.01 ||
@@ -816,6 +872,23 @@ export default function RrhhPlanillaPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  const actualizarAbonoPrestamo = (empleadoId: number, cuotaId: number, input: string) => {
+    if (!mismoPeriodo || saving || pagandoEmpleadoId !== null) return
+    const actual = cuotasPrestamoPorEmpleado[empleadoId] || []
+    const cuota = actual.find((c) => c.cuota_id === cuotaId)
+    if (!cuota) return
+    const numero = Number(input)
+    if (!Number.isFinite(numero) || numero < 0) return
+    const abonar = round2(Math.min(numero, cuota.saldo_disponible))
+    const siguientes = actual.map((c) => c.cuota_id === cuotaId ? { ...c, abonar } : c)
+    setCuotasPrestamoPorEmpleado((prev) => ({ ...prev, [empleadoId]: siguientes }))
+    const suma = round2(siguientes.reduce((acc, c) => acc + c.abonar, 0))
+    setFilas((prev) => prev.map((f) => f.empleado_id === empleadoId && f.estado === 'PENDIENTE'
+      ? calcularFila({ ...f, prestamos: String(suma) }, parametros)
+      : f))
+    setDirtyIds((prev) => prev.includes(empleadoId) ? prev : [...prev, empleadoId])
+  }
+
   const updateRow = (
     empleadoId: number,
     field: keyof PlanillaRow,
@@ -867,6 +940,10 @@ export default function RrhhPlanillaPage() {
     estado: undefined,
     fecha_pago: undefined,
     revision: row.revision,
+    cuotas_prestamo: (cuotasPrestamoPorEmpleado[row.empleado_id] || []).map((c) => ({
+      cuota_id: c.cuota_id,
+      monto: c.abonar,
+    })),
   })
 
   const guardarPlanilla = async () => {
@@ -1849,10 +1926,31 @@ export default function RrhhPlanillaPage() {
                       )
                     }
                   />
-                  {toNum(row.prestamos) > 0 && (
-                    <div className="text-[10px] text-slate-500 mt-1">
-                      Cuotas del período y vencidas
-                    </div>
+                  {(cuotasPrestamoPorEmpleado[row.empleado_id] || []).length > 0 && (
+                    <details className="mt-1 text-[10px] min-w-[145px]">
+                      <summary className="cursor-pointer text-blue-700 font-semibold">
+                        Abonos por cuota ({cuotasPrestamoPorEmpleado[row.empleado_id].length})
+                      </summary>
+                      <div className="mt-1 space-y-2 border rounded p-1 bg-slate-50">
+                        {cuotasPrestamoPorEmpleado[row.empleado_id].map((cuota) => (
+                          <label key={cuota.cuota_id} className="block">
+                            <span className="block text-slate-600">
+                              Cuota #{cuota.cuota_id} · Saldo {money(cuota.saldo_disponible)}
+                            </span>
+                            <span className="block text-slate-500">Abonar esta quincena:</span>
+                            <input
+                              type="number" min="0" step="0.01"
+                              max={cuota.saldo_disponible}
+                              className="border rounded px-1 py-1 w-full bg-white"
+                              value={cuota.abonar}
+                              disabled={row.estado !== 'PENDIENTE' || saving || pagandoEmpleadoId !== null}
+                              onChange={(e) => actualizarAbonoPrestamo(row.empleado_id, cuota.cuota_id, e.target.value)}
+                            />
+                          </label>
+                        ))}
+                        <div className="text-slate-600">Solo se cobrará al confirmar el pago real.</div>
+                      </div>
+                    </details>
                   )}
                 </td>
 
