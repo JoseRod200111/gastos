@@ -650,7 +650,7 @@ export default function RrhhPlanillaPage() {
       if (empleadosList.length === 0) {
         setFilas([])
         setMensaje(
-          'No se encontraron empleados aplicables a este período. Revisa fecha de ingreso, fecha de baja o permisos/RLS de rrhh_empleados.'
+          'No hay empleados para este período. Revisa sus fechas de ingreso y baja.'
         )
         return
       }
@@ -673,9 +673,8 @@ export default function RrhhPlanillaPage() {
           parametrosActuales
         )
         setPeriodoCargado(`${anio}-${mes}-${quincena}`)
-        setMensaje(
-          'Planilla preparada con empleados aplicables al período. Los ingresos a media quincena se calculan con días proporcionales. Revisa y guarda para fijar los cálculos.'
-        )
+        // La tabla muestra la planilla cargada; no es necesario otro aviso.
+        setMensaje('')
         return
       }
 
@@ -787,12 +786,11 @@ export default function RrhhPlanillaPage() {
       setFilas(rows)
       setDirtyIds(fichasParaActualizar)
       setPeriodoCargado(`${anio}-${mes}-${quincena}`)
+      // Mostrar únicamente los avisos que requieren una acción del usuario.
       setMensaje(
         fichasParaActualizar.length > 0
-          ? `${fichasParaActualizar.length} borrador(es) requieren guardar cuotas actualizadas. Revisa el líquido y GUARDA antes de confirmar pagos. No se modificaron fichas pagadas.`
-          : filasNuevas.length > 0
-            ? `Planilla cargada. Se agregaron ${filasNuevas.length} empleado(s) nuevos del período.`
-            : 'Planilla cargada. Cuotas pendientes y vencidas actualizadas en pantalla, sin marcar pagos.'
+          ? `${fichasParaActualizar.length} ficha(s) tienen descuentos actualizados. Revisa los importes y guarda los cambios.`
+          : ''
       )
     } catch (err) {
       console.error(err)
@@ -901,7 +899,7 @@ export default function RrhhPlanillaPage() {
       )
 
       if (pendientes.length === 0) {
-        setMensaje('No hay borradores pendientes que guardar.')
+        setMensaje('No hay fichas pendientes por guardar.')
         return
       }
 
@@ -909,9 +907,7 @@ export default function RrhhPlanillaPage() {
         !dirtyIds.length &&
         pendientes.every((r) => r.id !== null)
       ) {
-        setMensaje(
-          'Todas las fichas pendientes ya están guardadas y sin cambios.'
-        )
+        setMensaje('No hay cambios por guardar.')
         return
       }
 
@@ -941,9 +937,7 @@ export default function RrhhPlanillaPage() {
       }
 
       await cargarPlanilla()
-      setMensaje(
-        'Borradores guardados. NO se confirmó ningún pago ni se aplicaron descuentos.'
-      )
+      setMensaje('Borradores guardados correctamente.')
     } catch (err) {
       setMensaje(
         err instanceof Error
@@ -1008,9 +1002,7 @@ export default function RrhhPlanillaPage() {
       }
 
       await cargarPlanilla()
-      setMensaje(
-        `Pago real confirmado para ${row.codigo} y descuentos registrados una sola vez.`
-      )
+      setMensaje(`Pago confirmado para ${row.codigo}.`)
     } catch (err) {
       setMensaje(
         err instanceof Error
@@ -1457,6 +1449,9 @@ export default function RrhhPlanillaPage() {
             <div className="font-semibold">
               {fechas.fechaInicio} a {fechas.fechaFin}
             </div>
+            <div className="text-xs text-slate-500 mt-1">
+              Estado: {periodo ? periodo.estado : 'Sin registrar'}
+            </div>
           </div>
 
           <button
@@ -1486,15 +1481,6 @@ export default function RrhhPlanillaPage() {
               : 'Guardar borrador (sin pagar)'}
           </button>
         </div>
-
-        <p className="mt-3 text-sm text-slate-700">
-          {periodo
-            ? `Período #${periodo.id}: ${periodo.estado}. `
-            : 'Período todavía sin registrar. '}
-          Guardar es un borrador. Descargar PDF exige haber guardado,
-          y nunca marca un salario como pagado. Solo «Confirmar pago
-          real» aplica descuentos.
-        </p>
 
         {mensaje && (
           <div className="mt-3 border rounded p-3 text-sm bg-slate-50">
@@ -1601,13 +1587,6 @@ export default function RrhhPlanillaPage() {
       </section>
 
       <div className="flex flex-wrap justify-end gap-2 mb-3">
-        <Link
-          href="/rrhh/cuotas-pendientes"
-          className="bg-amber-700 hover:bg-amber-800 text-white px-4 py-2 rounded text-sm"
-        >
-          Cuotas pendientes y vencidas
-        </Link>
-
         <button
           type="button"
           onClick={imprimirReporteGeneral}
