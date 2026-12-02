@@ -26,6 +26,9 @@ type Venta = {
 }
 
 type Detalle = {
+  producto_id: number | null
+  producto_nombre: string | null
+  controla_inventario: boolean
   concepto: string
   cantidad: number
   precio_unitario: number
@@ -84,6 +87,19 @@ function round2(n: number) {
 function esPendienteDetalle(d: Detalle) {
   const metodo = d.forma_pago?.metodo?.toLowerCase() || ''
   return esMetodoPendiente(d.forma_pago_id, metodo)
+}
+
+function descripcionRealDetalle(d: Detalle) {
+  // No ocultar el producto real en ventas antiguas con un concepto escrito distinto.
+  if (d.controla_inventario && d.producto_nombre?.trim()) {
+    const real = d.producto_nombre.trim()
+    const texto = (d.concepto || '').trim()
+    const normaliza = (v: string) => v.toLocaleLowerCase('es').replace(/\s+/g,' ').trim()
+    return normaliza(texto) && normaliza(texto) !== normaliza(real)
+      ? `${real} (concepto anterior: ${texto})`
+      : real
+  }
+  return d.concepto
 }
 
 function textoPagoDetalle(d: Detalle, saldoVenta: number) {
@@ -241,7 +257,7 @@ export default function ReportesVentas() {
         while (true) {
           const { data, error: detErr } = await supabase
             .from('detalle_venta')
-            .select(`id, venta_id, concepto, cantidad, precio_unitario, importe,
+            .select(`id, venta_id, producto_id, productos(nombre,control_inventario), concepto, cantidad, precio_unitario, importe,
               forma_pago_id, forma_pago ( metodo ), documento`)
             .in('venta_id', bloque)
             .order('id', { ascending: true })
@@ -267,7 +283,11 @@ export default function ReportesVentas() {
       const row = d as Record<string, unknown>
       const key = Number(row.venta_id)
 
+      const catalogo = asObj<{ nombre: string; control_inventario: boolean }>(row.productos)
       ;(grouped[key] ||= []).push({
+        producto_id: row.producto_id == null ? null : Number(row.producto_id),
+        producto_nombre: catalogo?.nombre || null,
+        controla_inventario: Boolean(catalogo?.control_inventario),
         concepto: safeText(row.concepto),
         cantidad: Number(row.cantidad ?? 0),
         precio_unitario: Number(row.precio_unitario ?? 0),
@@ -798,7 +818,7 @@ export default function ReportesVentas() {
         body:
           det.length > 0
             ? det.map((d) => [
-                d.concepto,
+                descripcionRealDetalle(d),
                 String(d.cantidad),
                 q(d.precio_unitario),
                 q(d.importe),
@@ -1109,7 +1129,7 @@ export default function ReportesVentas() {
                   <tbody>
                     {(detalles[v.id] || []).map((d, i) => (
                       <tr key={i} className="border-t">
-                        <td className="p-2">{d.concepto}</td>
+                        <td className="p-2">{descripcionRealDetalle(d)}</td>
                         <td className="p-2 text-right">{d.cantidad}</td>
                         <td className="p-2 text-right">{q(d.precio_unitario)}</td>
                         <td className="p-2 text-right">{q(d.importe)}</td>
