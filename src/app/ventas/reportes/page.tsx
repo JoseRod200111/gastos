@@ -187,8 +187,8 @@ export default function ReportesVentas() {
     let query = supabase
       .from('ventas')
       .select(selectString)
-      .order('fecha', { ascending: false })
-      .order('id', { ascending: false })
+      .order('fecha', { ascending: true })
+      .order('id', { ascending: true })
 
     if (filtrosAplicados.id.trim()) query = query.eq('id', Number(filtrosAplicados.id))
     if (filtrosAplicados.empresa_id.trim()) {
