@@ -67,6 +67,11 @@ const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100
 
 const calcImporte = (cant: unknown, precio: unknown) => round2(toNum(cant) * toNum(precio))
 
+// El nombre que aparece en el detalle nunca determina qué producto mueve existencias:
+// esa relación se hace únicamente mediante producto_id.
+const normalizarNombre = (valor: string | null | undefined) =>
+  (valor || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase('es')
+
 const cloneDetalles = (src: Record<number, Detalle[]>) => {
   const out: Record<number, Detalle[]> = {}
   for (const [k, arr] of Object.entries(src)) {
@@ -118,6 +123,7 @@ export default function VerVentas() {
   const [guardandoCabeceraId, setGuardandoCabeceraId] = useState<number | null>(null)
   const [formasPago, setFormasPago] = useState<any[]>([])
   const [productos, setProductos] = useState<Producto[]>([])
+  const [errorProductos, setErrorProductos] = useState('')
 
   const [filtros, setFiltros] = useState<Filtros>({
     empresa_id: '',
@@ -145,20 +151,39 @@ export default function VerVentas() {
   /* catálogos */
   useEffect(() => {
     ;(async () => {
-      const [emp, div, fp, prods] = await Promise.all([
+      const [emp, div, fp] = await Promise.all([
         supabase.from('empresas').select('*'),
         supabase.from('divisiones').select('*'),
         supabase.from('forma_pago').select('*'),
-        supabase
-          .from('productos')
-          .select('id, nombre, sku, unidad, control_inventario')
-          .order('nombre', { ascending: true }),
       ])
 
       setEmpresas(emp.data || [])
       setDivisiones(div.data || [])
       setFormasPago(fp.data || [])
-      setProductos((prods.data as Producto[]) || [])
+
+      // Consultar todo el catálogo, no solo el primer lote de PostgREST.
+      // Un selector incompleto podría dejar una venta asociada al producto incorrecto.
+      try {
+        const lista: Producto[] = []
+        for (let inicio = 0; ; inicio += 1000) {
+          const { data, error } = await supabase
+            .from('productos')
+            .select('id, nombre, sku, unidad, control_inventario')
+            .order('nombre', { ascending: true })
+            .order('id', { ascending: true })
+            .range(inicio, inicio + 999)
+          if (error) throw error
+          lista.push(...((data || []) as Producto[]))
+          if (!data || data.length < 1000) break
+        }
+        setProductos(lista)
+        setErrorProductos('')
+      } catch (error) {
+        setProductos([])
+        setErrorProductos(
+          `No fue posible cargar los productos: ${error instanceof Error ? error.message : 'error desconocido'}. No se permitirán cambios de producto.`
+        )
+      }
 
       // Evitar el límite de 1000 registros de PostgREST: un desplegable
       // incompleto podría impedir corregir la venta hacia un cliente existente.
@@ -378,87 +403,6 @@ export default function VerVentas() {
     return round2(arr.reduce((acc, d) => acc + calcImporte(d.cantidad, d.precio_unitario), 0))
   }
 
-  const recalcularTotal = async (ventaId: number) => {
-    const { data: sumRows, error: sumErr } = await supabase
-      .from(DETALLE_VENTA_TABLE)
-      .select('importe')
-      .eq('venta_id', ventaId)
-
-    if (sumErr) {
-      console.error('No se pudo obtener los importes para recalcular total', sumErr)
-      return
-    }
-
-    const total = round2((sumRows || []).reduce((acc: number, r: any) => acc + Number(r.importe || 0), 0))
-
-    const { error: updErr } = await supabase
-      .from('ventas')
-      .update({ cantidad: total })
-      .eq('id', ventaId)
-
-    if (updErr) {
-      console.error('No se pudo actualizar el total de la venta', updErr)
-    }
-  }
-
-  const productoControlaInventario = (productoId: number | null) => {
-    if (!productoId) return false
-    const prod = productos.find((p) => p.id === productoId)
-    return Boolean(prod?.control_inventario)
-  }
-
-  const sincronizarMovimientoInventario = async (detalle: Detalle) => {
-    const detId = detalle.id
-    const productoId = detalle.producto_id ?? null
-    const cantidad = toNum(detalle.cantidad)
-
-    const { data: auth } = await supabase.auth.getUser()
-    const userId = auth?.user?.id || null
-
-    // Siempre eliminamos el movimiento anterior asociado a este detalle y recreamos si aplica.
-    const { error: delMovErr } = await supabase
-      .from('inventario_movimientos')
-      .delete()
-      .eq('venta_detalle_id', detId)
-
-    if (delMovErr) {
-      throw new Error(`No se pudo limpiar movimiento de inventario: ${delMovErr.message}`)
-    }
-
-    if (!productoId || cantidad <= 0 || !productoControlaInventario(productoId)) {
-      return
-    }
-
-    const { error: movErr } = await supabase.from('inventario_movimientos').insert({
-      producto_id: productoId,
-      tipo: 'SALIDA',
-      cantidad,
-      venta_detalle_id: detId,
-      observaciones: `Salida por edición/registro de venta #${detalle.venta_id}, detalle #${detId}`,
-      user_id: userId,
-    })
-
-    if (movErr) {
-      throw new Error(`No se pudo registrar movimiento de inventario: ${movErr.message}`)
-    }
-  }
-
-  const sincronizarPagoDesdeDetalle = async (detalleId: number) => {
-    if (!Number.isFinite(detalleId) || detalleId <= 0) return
-
-    const { error } = await supabase.rpc('ventas_sincronizar_pago_desde_detalle', {
-      p_detalle_id: detalleId,
-    })
-
-    if (error) {
-      console.error('No se pudo sincronizar pago desde detalle de venta:', error)
-      alert(
-        `ATENCIÓN: el detalle #${detalleId} se guardó, pero no se pudo sincronizar su cobro en Supabase. ` +
-        `No asumas que el movimiento de caja quedó registrado. Error: ${error.message}`
-      )
-    }
-  }
-
   /* edición CABECERA */
   const handleInputChangeCab = (id: number, field: keyof VentaCab, val: any) => {
     setVentas((prev) =>
@@ -499,7 +443,7 @@ export default function VerVentas() {
     setGuardandoCabeceraId(venta.id)
     try {
       if (ventasConPendientes[venta.id]) {
-        await guardarDetallesPendientes(venta.id)
+        throw new Error('Guarda primero los cambios de cada detalle. La cabecera no descarta ni guarda automáticamente los renglones pendientes.')
       }
 
       if (cambiaCliente) {
@@ -530,7 +474,6 @@ export default function VerVentas() {
         if (error) throw new Error(error.message)
       }
 
-      await recalcularTotal(venta.id)
       await cargarDatos()
       alert(cambiaCliente
         ? 'Cliente actualizado. Venta y pagos vinculados trasladados al nuevo cliente.'
@@ -564,13 +507,18 @@ export default function VerVentas() {
           if (field === 'precio_unitario') d.precio_unitario = Number(value)
           d.importe = calcImporte(d.cantidad, d.precio_unitario)
         } else if (field === 'producto_id') {
-          d.producto_id = value ? Number(value) : null
+          const nuevoProductoId = value ? Number(value) : null
+          const cambioProducto = d.producto_id !== nuevoProductoId
+          const prod = productos.find((p) => p.id === nuevoProductoId) || null
 
-          const prod = productos.find((p) => p.id === Number(value)) || null
+          d.producto_id = nuevoProductoId
           d.productos = prod
 
-          if (prod?.nombre && !(d.concepto || '').trim()) {
-            d.concepto = prod.nombre
+          // IMPORTANTE: seleccionar otro producto cambia el producto REAL de la
+          // venta. Sincronizar también la descripción; no conservar el nombre
+          // del artículo anterior (el inventario se relaciona por producto_id).
+          if (cambioProducto && prod?.nombre) {
+            d.concepto = prod.nombre.trim()
           }
         } else if (field === 'forma_pago_id') {
           d.forma_pago_id = value ? Number(value) : null
@@ -598,176 +546,94 @@ export default function VerVentas() {
   }
 
   const quitarDetalleLocal = (ventaId: number, detId: number) => {
-    setDetalles((prev) => ({
-      ...prev,
-      [ventaId]: (prev[ventaId] || []).filter((d) => d.id !== detId),
+    const restantes = (detalles[ventaId] || []).filter((d) => d.id !== detId)
+    setDetalles((prev) => ({ ...prev, [ventaId]: restantes }))
+    marcarPendiente(ventaId, restantes.some((d) => {
+      const original = (detallesOriginal[ventaId] || []).find((x) => x.id === d.id)
+      return !original || !detalleEqual(d, original)
     }))
-
-    marcarPendiente(ventaId, true)
   }
 
   const validarDetalle = (det: Detalle) => {
-    if (!(det.concepto || '').trim()) return 'El concepto es obligatorio.'
-    if (toNum(det.cantidad) <= 0) return 'La cantidad debe ser mayor que 0.'
-    if (toNum(det.precio_unitario) < 0) return 'El precio unitario no puede ser negativo.'
+    const prod = productos.find((p) => p.id === det.producto_id) || det.productos
+    if (det.producto_id != null && !prod) return 'El producto seleccionado no está cargado en el catálogo.'
+    if (!prod && !(det.concepto || '').trim()) return 'Selecciona un producto o indica un concepto.'
+    if (!Number.isFinite(toNum(det.cantidad)) || toNum(det.cantidad) <= 0) return 'La cantidad debe ser mayor que cero.'
+    if (!Number.isFinite(toNum(det.precio_unitario)) || toNum(det.precio_unitario) < 0) return 'Precio unitario inválido.'
     return ''
   }
 
+  // El guardado es una sola operación SQL. El trigger existente de Supabase
+  // administra el inventario, sin DELETE/INSERT manual de movimientos desde React.
   const guardarDetalle = async (ventaId: number, det: Detalle) => {
+    if (guardandoDetalleId !== null || guardandoCabeceraId !== null) return
     const msg = validarDetalle(det)
-
-    if (msg) {
-      alert(msg)
-      return
-    }
+    if (msg) return alert(msg)
+    if (errorProductos) return alert(errorProductos)
 
     setGuardandoDetalleId(det.id)
-
     try {
-      const detFinal: Detalle = {
-        ...det,
-        venta_id: ventaId,
-        concepto: (det.concepto || '').trim(),
-        cantidad: toNum(det.cantidad),
-        precio_unitario: toNum(det.precio_unitario),
-        importe: calcImporte(det.cantidad, det.precio_unitario),
-        documento: det.documento || null,
+      const prod = productos.find((p) => p.id === det.producto_id) || det.productos
+      const conceptoFinal = prod?.control_inventario
+        ? (prod.nombre || '').trim()
+        : (det.concepto || '').trim() || (prod?.nombre || '').trim()
+      if (!conceptoFinal) throw new Error('Selecciona un producto o concepto válido.')
+
+      const { data, error } = await supabase.rpc('ventas_guardar_detalle_seguro', {
+        p_venta_id: ventaId,
+        p_detalle_id: esDetalleNuevo(det) ? null : det.id,
+        p_producto_id: det.producto_id,
+        p_concepto: conceptoFinal,
+        p_cantidad: toNum(det.cantidad),
+        p_precio_unitario: toNum(det.precio_unitario),
+        p_forma_pago_id: det.forma_pago_id,
+        p_documento: (det.documento || '').trim() || null,
+      }).single()
+      if (error) throw new Error(error.message)
+
+      const resultado = data as { detalle_id: number; total_venta: number } | null
+      const nuevoId = Number(resultado?.detalle_id || 0)
+      if (!nuevoId) throw new Error('El servidor no confirmó el ID del detalle guardado.')
+
+      // Se relee lo que quedó efectivamente escrito en la base, no lo que
+      // mostraba el formulario antes de confirmar.
+      const { data: guardado, error: leerError } = await supabase
+        .from(DETALLE_VENTA_TABLE)
+        .select('id,venta_id,producto_id,concepto,cantidad,precio_unitario,importe,forma_pago_id,documento,productos(id,nombre,sku,unidad,control_inventario)')
+        .eq('id', nuevoId)
+        .eq('venta_id', ventaId)
+        .single()
+      if (leerError || !guardado) {
+        throw new Error('El cambio se guardó en Supabase, pero no pudo releerse. Actualiza la página para verificar. ' + (leerError?.message || ''))
       }
 
-      const payload = {
-        venta_id: ventaId,
-        producto_id: detFinal.producto_id,
-        concepto: detFinal.concepto,
-        cantidad: detFinal.cantidad,
-        precio_unitario: detFinal.precio_unitario,
-        importe: detFinal.importe,
-        forma_pago_id: detFinal.forma_pago_id,
-        documento: detFinal.documento,
-      }
-
-      let detalleGuardado: Detalle = detFinal
-
-      if (esDetalleNuevo(detFinal)) {
-        const { data, error } = await supabase
-          .from(DETALLE_VENTA_TABLE)
-          .insert(payload)
-          .select(
-            `
-            id, venta_id, producto_id, concepto, cantidad,
-            precio_unitario, importe, forma_pago_id, documento,
-            productos ( id, nombre, sku, unidad, control_inventario )
-          `
-          )
-          .single()
-
-        if (error) {
-          alert('Error al agregar el detalle')
-          console.error(error)
-          return
-        }
-
-        detalleGuardado = {
-          ...(data as unknown as Detalle),
-          importe: calcImporte((data as any).cantidad, (data as any).precio_unitario),
-          productos: ((data as any).productos ?? null) as Producto | null,
-        }
-      } else {
-        const { data, error } = await supabase
-          .from(DETALLE_VENTA_TABLE)
-          .update(payload)
-          .eq('id', detFinal.id)
-          .select(
-            `
-            id, venta_id, producto_id, concepto, cantidad,
-            precio_unitario, importe, forma_pago_id, documento,
-            productos ( id, nombre, sku, unidad, control_inventario )
-          `
-          )
-          .single()
-
-        if (error) {
-          alert('Error al guardar el detalle')
-          console.error(error)
-          return
-        }
-
-        detalleGuardado = {
-          ...(data as unknown as Detalle),
-          importe: calcImporte((data as any).cantidad, (data as any).precio_unitario),
-          productos: ((data as any).productos ?? null) as Producto | null,
-        }
-      }
-
-      await sincronizarMovimientoInventario(detalleGuardado)
-      await sincronizarPagoDesdeDetalle(detalleGuardado.id)
-
-      setDetalles((prev) => {
-        const copy = { ...prev }
-        const arr = [...(copy[ventaId] || [])]
-        const idx = arr.findIndex((x) => x.id === det.id)
-
-        if (idx >= 0) arr[idx] = detalleGuardado
-        else arr.push(detalleGuardado)
-
-        copy[ventaId] = arr
-        return copy
+      const actualizado = guardado as unknown as Detalle
+      const otrosPendientes = (detalles[ventaId] || []).some((item) => {
+        if (item.id === det.id) return false
+        const original = (detallesOriginal[ventaId] || []).find((x) => x.id === item.id)
+        return !original || !detalleEqual(item, original)
       })
 
+      setDetalles((prev) => ({
+        ...prev,
+        [ventaId]: (prev[ventaId] || []).map((item) => item.id === det.id ? actualizado : item),
+      }))
       setDetallesOriginal((prev) => {
-        const copy = { ...prev }
-        const arr = [...(copy[ventaId] || [])]
-        const idx = arr.findIndex((x) => x.id === detalleGuardado.id)
-
-        if (idx >= 0) arr[idx] = detalleGuardado
-        else arr.push(detalleGuardado)
-
-        copy[ventaId] = arr.map((x) => ({
-          ...x,
-          productos: x.productos ? { ...x.productos } : null,
-        }))
-
-        return copy
+        const originales = (prev[ventaId] || []).filter((item) => item.id !== det.id && item.id !== nuevoId)
+        return { ...prev, [ventaId]: [...originales, actualizado] }
       })
-
-      await recalcularTotal(ventaId)
-      await cargarDatos()
-    } catch (e) {
-      alert('Error al guardar el detalle. Revisa consola.')
-      console.error(e)
+      setVentas((prev) => prev.map((v) => v.id === ventaId
+        ? { ...v, cantidad: Number(resultado?.total_venta || 0) }
+        : v))
+      marcarPendiente(ventaId, otrosPendientes)
+      setMensaje(`Detalle #${nuevoId} guardado. Producto, concepto e inventario sincronizados en Supabase.`)
+    } catch (error) {
+      const motivo = error instanceof Error ? error.message : 'Error desconocido'
+      alert(`No se pudo completar el guardado. ${motivo}`)
+      console.error(error)
     } finally {
       setGuardandoDetalleId(null)
     }
-  }
-
-  const guardarDetallesPendientes = async (ventaId: number) => {
-    const actuales = detalles[ventaId] || []
-    const orig = detallesOriginal[ventaId] || []
-
-    const origById = new Map<number, Detalle>()
-    orig.forEach((d) => origById.set(d.id, d))
-
-    for (const d of actuales) {
-      const dOrig = origById.get(d.id)
-      const importeCalc = calcImporte(d.cantidad, d.precio_unitario)
-      const detFinal: Detalle = { ...d, importe: importeCalc }
-
-      if (!dOrig || !detalleEqual(detFinal, dOrig)) {
-        await guardarDetalle(ventaId, detFinal)
-      }
-    }
-
-    marcarPendiente(ventaId, false)
-
-    setDetallesOriginal((prev) => {
-      const copy = { ...prev }
-      copy[ventaId] = (detalles[ventaId] || [])
-        .filter((d) => !esDetalleNuevo(d))
-        .map((d) => ({
-          ...d,
-          productos: d.productos ? { ...d.productos } : null,
-        }))
-      return copy
-    })
   }
 
   const eliminarDetalle = async (ventaId: number, detId: number) => {
@@ -775,35 +641,26 @@ export default function VerVentas() {
       quitarDetalleLocal(ventaId, detId)
       return
     }
+    if (guardandoDetalleId !== null || guardandoCabeceraId !== null) return
+    if (!window.confirm('¿Eliminar definitivamente esta línea? El inventario se ajustará en la misma transacción.')) return
 
-    if (!confirm('¿Eliminar este detalle de la venta?')) return
-
+    setGuardandoDetalleId(detId)
     try {
-      const { error: delMovErr } = await supabase
-        .from('inventario_movimientos')
-        .delete()
-        .eq('venta_detalle_id', detId)
-
-      if (delMovErr) {
-        alert('No se pudo eliminar el movimiento de inventario del detalle.')
-        console.error(delMovErr)
-        return
-      }
-
-      const { error } = await supabase.from(DETALLE_VENTA_TABLE).delete().eq('id', detId)
-
-      if (error) {
-        alert('Error al eliminar el detalle')
-        console.error(error)
-        return
-      }
-
-      await sincronizarPagoDesdeDetalle(detId)
-      await recalcularTotal(ventaId)
-      await cargarDatos()
-    } catch (e) {
-      alert('Error al eliminar detalle. Revisa consola.')
-      console.error(e)
+      const { data, error } = await supabase.rpc('ventas_eliminar_detalle_seguro', {
+        p_venta_id: ventaId, p_detalle_id: detId,
+      }).single()
+      if (error) throw new Error(error.message)
+      const total = Number((data as { total_venta: number } | null)?.total_venta || 0)
+      setDetalles((prev) => ({ ...prev, [ventaId]: (prev[ventaId] || []).filter((x) => x.id !== detId) }))
+      setDetallesOriginal((prev) => ({ ...prev, [ventaId]: (prev[ventaId] || []).filter((x) => x.id !== detId) }))
+      setVentas((prev) => prev.map((v) => v.id === ventaId ? { ...v, cantidad: total } : v))
+      setMensaje(`Detalle #${detId} eliminado con su ajuste de inventario y total.`)
+    } catch (error) {
+      const motivo = error instanceof Error ? error.message : 'Error desconocido'
+      alert(`No se pudo eliminar el detalle. ${motivo}`)
+      console.error(error)
+    } finally {
+      setGuardandoDetalleId(null)
     }
   }
 
@@ -921,6 +778,11 @@ export default function VerVentas() {
       {errorClientes ? (
         <div className="mb-4 border rounded bg-red-50 text-red-800 px-3 py-2 text-sm">
           {errorClientes}
+        </div>
+      ) : null}
+      {errorProductos ? (
+        <div role="alert" className="mb-4 border rounded bg-red-50 text-red-800 px-3 py-2 text-sm">
+          {errorProductos}
         </div>
       ) : null}
 
@@ -1095,8 +957,8 @@ export default function VerVentas() {
           <table className="w-full text-sm border">
             <thead className="bg-gray-200">
               <tr>
-                <th className="p-2 text-left">Producto</th>
-                <th className="p-2 text-left">Concepto</th>
+                <th className="p-2 text-left">Producto real (inventario)</th>
+                <th className="p-2 text-left">Concepto / descripción</th>
                 <th className="p-2 text-left">Cantidad</th>
                 <th className="p-2 text-left">Precio Unit.</th>
                 <th className="p-2 text-left">Importe</th>
@@ -1108,9 +970,13 @@ export default function VerVentas() {
 
             <tbody>
               {(detalles[v.id] || []).map((d) => {
-                const prodSel = d.productos
+                const prodSel = productos.find((p) => p.id === d.producto_id) || d.productos
+                const controlaInventario = Boolean(d.producto_id && prodSel?.control_inventario)
+                const nombreCatalogo = (prodSel?.nombre || '').trim()
+                const conceptoDistinto = controlaInventario && nombreCatalogo &&
+                  normalizarNombre(d.concepto) !== normalizarNombre(nombreCatalogo)
                 const invBadge =
-                  d.producto_id && prodSel?.control_inventario ? (
+                  controlaInventario ? (
                     <span className="ml-2 text-[10px] bg-emerald-600 text-white px-1.5 py-0.5 rounded">
                       inv
                     </span>
@@ -1118,6 +984,9 @@ export default function VerVentas() {
 
                 const importeUI = calcImporte(d.cantidad, d.precio_unitario)
                 const guardandoEste = guardandoDetalleId === d.id
+                const detallePendiente = esDetalleNuevo(d) || !detalleEqual(
+                  d, (detallesOriginal[v.id] || []).find((x) => x.id === d.id) || detalleVacio(v.id)
+                )
 
                 return (
                   <tr key={d.id} className="border-t">
@@ -1125,20 +994,30 @@ export default function VerVentas() {
                       <select
                         className="border p-1 w-full"
                         value={d.producto_id ?? ''}
-                        onChange={(ev: React.ChangeEvent<HTMLSelectElement>) =>
-                          handleInputChangeDet(
-                            v.id,
-                            d.id,
-                            'producto_id',
-                            ev.target.value ? Number(ev.target.value) : null
-                          )
-                        }
+                        disabled={Boolean(errorProductos) || guardandoDetalleId !== null || guardandoCabeceraId !== null}
+                        title="Este selector determina el producto real de la venta y su inventario. El concepto es solo una descripción."
+                        onChange={(ev: React.ChangeEvent<HTMLSelectElement>) => {
+                          const nuevoId = ev.target.value ? Number(ev.target.value) : null
+                          if (nuevoId === d.producto_id) return
+                          if (!esDetalleNuevo(d) && (controlaInventario || productos.find((p) => p.id === nuevoId)?.control_inventario)) {
+                            const acepta = window.confirm(
+                              'Vas a cambiar el producto real de esta venta. La cantidad dejará de corresponder al producto anterior y se asociará al nuevo al guardar. ¿Continuar?'
+                            )
+                            if (!acepta) return
+                          }
+                          handleInputChangeDet(v.id, d.id, 'producto_id', nuevoId)
+                        }}
                       >
                         <option value="">— Sin producto —</option>
 
+                        {d.producto_id && !productos.some((p) => p.id === d.producto_id) && (
+                          <option value={d.producto_id}>
+                            {prodSel?.nombre || `Producto #${d.producto_id}`} (no cargado)
+                          </option>
+                        )}
                         {productos.map((p) => (
                           <option key={p.id} value={p.id}>
-                            {p.nombre ?? `#${p.id}`}
+                            {p.sku ? `${p.sku} — ` : ''}{p.nombre ?? `#${p.id}`}
                           </option>
                         ))}
                       </select>
@@ -1155,12 +1034,35 @@ export default function VerVentas() {
 
                     <td className="p-2">
                       <input
-                        className="border p-1 w-full"
+                        className={`border p-1 w-full ${controlaInventario ? 'bg-gray-100 text-gray-700' : ''}`}
                         value={d.concepto ?? ''}
+                        readOnly={controlaInventario}
+                        title={controlaInventario
+                          ? 'Para cambiar este producto controlado, utiliza el selector Producto real. El texto no modifica inventario.'
+                          : 'Descripción libre: no sustituye al identificador del producto.'}
                         onChange={(ev: React.ChangeEvent<HTMLInputElement>) =>
                           handleInputChangeDet(v.id, d.id, 'concepto', ev.target.value)
                         }
                       />
+                      {controlaInventario && !conceptoDistinto && (
+                        <div className="text-[11px] text-gray-600 mt-1">
+                          Vinculado al producto seleccionado.
+                        </div>
+                      )}
+                      {conceptoDistinto && (
+                        <div role="alert" className="text-[11px] text-amber-800 mt-1">
+                          <div>
+                            Descripción histórica distinta del producto real: «{nombreCatalogo}».
+                          </div>
+                          <button
+                            type="button"
+                            className="mt-1 border border-amber-700 rounded px-1.5 py-0.5 bg-amber-50"
+                            onClick={() => handleInputChangeDet(v.id, d.id, 'concepto', nombreCatalogo)}
+                          >
+                            Corregir descripción
+                          </button>
+                        </div>
+                      )}
                     </td>
 
                     <td className="p-2">
@@ -1229,10 +1131,10 @@ export default function VerVentas() {
                       <div className="flex flex-col gap-1">
                         <button
                           onClick={() => guardarDetalle(v.id, d)}
-                          disabled={guardandoEste}
-                          className="bg-green-600 disabled:bg-green-400 text-white px-2 py-1 rounded text-xs"
+                          disabled={guardandoDetalleId !== null || guardandoCabeceraId !== null || (!detallePendiente && !esDetalleNuevo(d))}
+                          className="bg-green-600 disabled:bg-gray-400 text-white px-2 py-1 rounded text-xs"
                         >
-                          {guardandoEste ? 'Guardando...' : esDetalleNuevo(d) ? 'Agregar' : 'Guardar'}
+                          {guardandoEste ? 'Guardando...' : esDetalleNuevo(d) ? 'Agregar' : detallePendiente ? 'Guardar cambio' : 'Guardado'}
                         </button>
 
                         <button
