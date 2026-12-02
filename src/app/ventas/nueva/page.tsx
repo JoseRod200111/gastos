@@ -317,12 +317,15 @@ export default function NuevaVenta() {
         v = parseFloat(val || '0')
       }
 
+      const linea = { ...copy[i] }
       if (field === 'producto_id') {
         const prod = productos.find((p) => String(p.id) === String(val))
-        if (prod && !copy[i].concepto.trim()) copy[i].concepto = prod.nombre
+        // Seleccionar producto renueva SIEMPRE el concepto correspondiente.
+        // Al quitar el producto se limpia la descripción antigua.
+        linea.concepto = prod?.nombre ?? ''
       }
 
-      copy[i] = { ...copy[i], [field]: v }
+      copy[i] = { ...linea, [field]: v }
       return copy
     })
   }
@@ -443,7 +446,9 @@ export default function NuevaVenta() {
 
         return {
           producto_id: d.producto_id ? Number(d.producto_id) : null,
-          concepto: d.concepto.trim(),
+          concepto: (productos.find((p) => String(p.id) === String(d.producto_id))?.control_inventario
+            ? productos.find((p) => String(p.id) === String(d.producto_id))!.nombre
+            : d.concepto).trim(),
           cantidad: d.cantidad,
           precio_unitario: d.precio_unitario,
           importe,
@@ -731,10 +736,12 @@ export default function NuevaVenta() {
           </select>
 
           <input
-            className="border p-2"
+            className={`border p-2 ${productos.some((p) => String(p.id) === String(d.producto_id) && p.control_inventario) ? 'bg-gray-100' : ''}`}
             placeholder="Concepto"
             value={d.concepto}
+            readOnly={productos.some((p) => String(p.id) === String(d.producto_id) && p.control_inventario)}
             onChange={(e) => handleDetalleChange(i, 'concepto', e.target.value)}
+            title="Cuando el artículo controla existencias, la descripción proviene del catálogo."
             aria-label="Concepto"
           />
 
