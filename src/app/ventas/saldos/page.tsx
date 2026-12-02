@@ -15,6 +15,18 @@ type Cliente = {
   nit?: string | null
 }
 
+type VentaSaldoBase = {
+  venta_id: number
+  fecha: string
+  cliente_id: number
+  nombre: string
+  nit: string | null
+  credito: number
+  abonado: number
+  saldo: number
+  requiereRevision: boolean
+}
+
 type SaldoItem = {
   cliente_id: number
   nombre: string
@@ -131,7 +143,9 @@ function nombreArchivo() {
 export default function SaldosPorClientePage() {
   const [clientes, setClientes] = useState<Cliente[]>([])
   const [selectedClienteId, setSelectedClienteId] = useState<string>('')
-  const [rows, setRows] = useState<SaldoItem[]>([])
+  const [ventasBase, setVentasBase] = useState<VentaSaldoBase[]>([])
+  const [fechaDesde, setFechaDesde] = useState('')
+  const [fechaHasta, setFechaHasta] = useState('')
   const [loading, setLoading] = useState(false)
   const [generando, setGenerando] = useState(false)
 
@@ -141,6 +155,30 @@ export default function SaldosPorClientePage() {
   )
 
   const selectedClienteNombre = selectedCliente?.nombre || 'Cliente seleccionado'
+
+  // Filtra por fecha ORIGINAL de la venta, pero conserva los abonos generales
+  // distribuidos sobre TODO el historial, nunca solamente sobre el rango.
+  const rows = useMemo<SaldoItem[]>(() => {
+    const mapa: Record<number, SaldoItem> = {}
+    for (const v of ventasBase) {
+      if (fechaDesde && v.fecha < fechaDesde) continue
+      if (fechaHasta && v.fecha > fechaHasta) continue
+      if (!mapa[v.cliente_id]) {
+        mapa[v.cliente_id] = {
+          cliente_id: v.cliente_id, nombre: v.nombre, nit: v.nit,
+          credito: 0, abonado: 0, saldo: 0, revisiones: 0,
+        }
+      }
+      const r = mapa[v.cliente_id]
+      r.credito += v.credito
+      r.abonado += v.abonado
+      r.saldo += v.saldo
+      if (v.requiereRevision) r.revisiones++
+    }
+    return Object.values(mapa).map((r) => ({
+      ...r, credito: round2(r.credito), abonado: round2(r.abonado), saldo: round2(r.saldo),
+    })).sort((a,b) => a.nombre.localeCompare(b.nombre))
+  }, [ventasBase, fechaDesde, fechaHasta])
 
   const totals = useMemo(() => {
     const tCredito = rows.reduce((s, r) => s + toNum(r.credito), 0)
@@ -180,7 +218,7 @@ export default function SaldosPorClientePage() {
 
       if (mpErr) {
         console.error('Error cargando métodos pendientes:', mpErr)
-        setRows([])
+        setVentasBase([])
         return
       }
 
@@ -192,7 +230,7 @@ export default function SaldosPorClientePage() {
 
       if (detErr) {
         console.error('Error cargando detalle de saldos:', detErr)
-        setRows([])
+        setVentasBase([])
         return
       }
 
@@ -247,7 +285,7 @@ export default function SaldosPorClientePage() {
 
         if (pagosErr) {
           console.error('Error cargando abonos:', pagosErr)
-          setRows([])
+          setVentasBase([])
           alert('No se pudieron consultar los abonos. El saldo no está disponible.')
           return
         } else {
@@ -270,7 +308,7 @@ export default function SaldosPorClientePage() {
         totalesGenerales = await obtenerAbonosGeneralesPorCliente(idsDeClientes)
       } catch (error) {
         console.error('Error cargando abonos generales:', error)
-        setRows([])
+        setVentasBase([])
         alert('No se pudieron verificar los abonos generales. Reintenta antes de consultar los saldos.')
         return
       }
@@ -306,41 +344,22 @@ export default function SaldosPorClientePage() {
         }
       }
 
-      const porCliente: Record<number, SaldoItem> = {}
-
+      const normalizados: VentaSaldoBase[] = []
       for (const venta of Object.values(porVenta)) {
-        // Los detalles de contado no generan saldo, aunque sus asientos
-        // automáticos en pagos_venta todavía no estén completos.
         const resultado = calcularSaldoVenta([
           { importe: venta.credito, forma_pago_id: null, metodo: 'Pendiente de Pago' },
           { importe: round2(venta.total - venta.credito), forma_pago_id: null, metodo: 'Contado' },
         ], venta.abonado)
         if (resultado.saldo <= 0.000001) continue
         const c = clientesMap.get(venta.cliente_id)
-        if (!porCliente[venta.cliente_id]) {
-          porCliente[venta.cliente_id] = {
-            cliente_id: venta.cliente_id,
-            nombre: c?.nombre || `Cliente #${venta.cliente_id}`,
-            nit: c?.nit || null,
-            credito: 0, abonado: 0, saldo: 0, revisiones: 0,
-          }
-        }
-        porCliente[venta.cliente_id].credito += resultado.credito
-        porCliente[venta.cliente_id].abonado += resultado.abonado
-        porCliente[venta.cliente_id].saldo += resultado.saldo
-        if (resultado.requiereRevision) porCliente[venta.cliente_id].revisiones += 1
+        normalizados.push({
+          venta_id: venta.venta_id, fecha: fechasPorVenta[venta.venta_id] || '',
+          cliente_id: venta.cliente_id, nombre: c?.nombre || `Cliente #${venta.cliente_id}`,
+          nit: c?.nit || null, credito: resultado.credito, abonado: resultado.abonado,
+          saldo: resultado.saldo, requiereRevision: resultado.requiereRevision,
+        })
       }
-
-      const normalizados = Object.values(porCliente)
-        .map((r) => ({
-          ...r,
-          credito: round2(r.credito),
-          abonado: round2(r.abonado),
-          saldo: round2(r.saldo),
-        }))
-        .sort((a, b) => a.nombre.localeCompare(b.nombre))
-
-      setRows(normalizados)
+      setVentasBase(normalizados)
     } finally {
       setLoading(false)
     }
@@ -381,9 +400,10 @@ export default function SaldosPorClientePage() {
         : 'Cliente: Todos los clientes con saldo pendiente'
 
       doc.text(clienteTxt, 14, 41)
+      doc.text(`Fecha de venta: ${fechaDesde || 'Inicio'} a ${fechaHasta || 'Hoy / sin limite'}`, 14, 46)
 
       autoTable(doc, {
-        startY: 47,
+        startY: 52,
         head: [['Resumen', 'Valor']],
         body: [
           ['Total a crédito', fmtQ(totals.tCredito)],
@@ -519,6 +539,30 @@ export default function SaldosPorClientePage() {
         >
           ⬅ Volver al Menú de Ventas
         </Link>
+      </div>
+
+      <div className="border rounded p-4 bg-white mb-4 text-sm">
+        <div className="font-semibold mb-2">Consultar deuda por fecha de venta</div>
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="text-xs font-semibold">Desde
+            <input type="date" className="block border rounded p-2 mt-1"
+              value={fechaDesde} onChange={(e) => setFechaDesde(e.target.value)} />
+          </label>
+          <label className="text-xs font-semibold">Hasta
+            <input type="date" className="block border rounded p-2 mt-1"
+              value={fechaHasta} onChange={(e) => setFechaHasta(e.target.value)} />
+          </label>
+          <button className="bg-slate-600 hover:bg-slate-700 text-white px-3 py-2 rounded text-xs"
+            onClick={() => { setFechaDesde(''); setFechaHasta('') }}>Todo el historial</button>
+          <button className="bg-sky-700 hover:bg-sky-800 text-white px-3 py-2 rounded text-xs"
+            onClick={() => {
+              const hoy = new Date(); const y = hoy.getFullYear(), mes = String(hoy.getMonth()+1).padStart(2,'0')
+              setFechaDesde(`${y}-${mes}-01`); setFechaHasta(`${y}-${mes}-${String(hoy.getDate()).padStart(2,'0')}`)
+            }}>Mes actual</button>
+        </div>
+        {fechaDesde && fechaHasta && fechaDesde > fechaHasta &&
+          <div className="text-red-700 mt-2">La fecha inicial es posterior a la fecha final.</div>}
+        <p className="text-xs text-gray-600 mt-2">Se muestra el saldo pendiente <b>actual</b> de las ventas realizadas en el rango. No es un saldo historico al cierre de esas fechas; los pagos generales se aplican primero al historial completo del cliente.</p>
       </div>
 
       <div className="border rounded p-4 bg-white mb-4 text-sm">
