@@ -7,6 +7,7 @@ import { useSearchParams } from 'next/navigation'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { supabase } from '@/lib/supabaseClient'
+import { descargarReciboAbono, leerReciboAbono, type DatosRecibo } from '@/lib/ventasRecibosAbono'
 
 export const dynamic = 'force-dynamic'
 
@@ -160,6 +161,9 @@ function AbonosClienteInner() {
   const [usuarios, setUsuarios] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(false)
   const [generando, setGenerando] = useState(false)
+  const [descargandoRecibo, setDescargandoRecibo] = useState<number | null>(null)
+  const [recibos, setRecibos] = useState<Array<{id:number,fecha:string,monto:number,saldo_antes:number,saldo_despues:number,documento:string|null}>>([])
+  const [reciboPorPago, setReciboPorPago] = useState<Record<number, number>>({})
 
   const [filtros, setFiltros] = useState({
     desde: '',
@@ -185,6 +189,11 @@ function AbonosClienteInner() {
       return true
     })
   }, [pagos, filtros])
+
+  const recibosVisibles = useMemo(() => recibos.filter(r =>
+    (!filtros.desde || r.fecha >= filtros.desde) &&
+    (!filtros.hasta || r.fecha <= filtros.hasta)
+  ), [recibos, filtros.desde, filtros.hasta])
 
   const totalAbonado = useMemo(
     () => round2(pagosFiltrados.reduce((s, p) => s + toNum(p.monto), 0)),
@@ -272,12 +281,68 @@ function AbonosClienteInner() {
     }
   }, [])
 
+  const cargarRecibos = useCallback(async (id: number) => {
+    const todos: Array<{id:number,fecha:string,monto:number,saldo_antes:number,saldo_despues:number,documento:string|null}> = []
+    let pos = 0
+    while (true) {
+      const {data,error} = await supabase.from('ventas_abono_recibos')
+        .select('id,fecha,monto,saldo_antes,saldo_despues,documento')
+        .eq('cliente_id',id).order('id',{ascending:false}).range(pos,pos+PAGE_SIZE-1)
+      if (error) { console.error('Recibos no disponibles:',error); setRecibos([]); setReciboPorPago({}); return }
+      todos.push(...(data || []).map(r=>({id:Number(r.id),fecha:r.fecha,monto:Number(r.monto),
+        saldo_antes:Number(r.saldo_antes),saldo_despues:Number(r.saldo_despues),documento:r.documento})))
+      if (!data || data.length<PAGE_SIZE) break
+      pos+=PAGE_SIZE
+    }
+    setRecibos(todos)
+    const porPago: Record<number,number> = {}
+    for(let n=0;n<todos.length;n+=300) {
+      const ids=todos.slice(n,n+300).map(r=>r.id)
+      let pos=0
+      while(ids.length) {
+        const {data,error}=await supabase.from('ventas_abono_recibo_detalles')
+          .select('recibo_id,pago_id').in('recibo_id',ids)
+          .order('id',{ascending:true}).range(pos,pos+PAGE_SIZE-1)
+        if(error) {console.error('No se pudo vincular recibos:',error);break}
+        for(const r of data || []) porPago[Number(r.pago_id)]=Number(r.recibo_id)
+        if(!data || data.length<PAGE_SIZE) break
+        pos+=PAGE_SIZE
+      }
+    }
+    setReciboPorPago(porPago)
+  },[])
+
+  async function imprimirRecibo(pago: PagoRow, reciboId?: number) {
+    setDescargandoRecibo(reciboId || -pago.id)
+    try {
+      if(reciboId) {
+        const r=await leerReciboAbono(reciboId,cliente.nombre || `Cliente #${clienteId}`,cliente.nit)
+        await descargarReciboAbono(r)
+      } else {
+        // Los pagos anteriores a esta mejora no guardan foto del saldo al momento del cobro.
+        const r: DatosRecibo = {
+          id:pago.id,cliente_id:clienteId,cliente_nombre:cliente.nombre || `Cliente #${clienteId}`,
+          cliente_nit:cliente.nit,fecha:pago.fecha,monto:pago.monto,
+          metodo:pago.forma_pago?.metodo || 'No indicado',documento:pago.documento,
+          observaciones:pago.observaciones,registrado_en:pago.created_at,
+          saldo_antes:null,saldo_despues:null,historico:true,
+          aplicaciones:pago.venta_id==null?[]:[{venta_id:pago.venta_id,monto:pago.monto}],
+        }
+        await descargarReciboAbono(r)
+      }
+    } catch(e) {
+      console.error('No se pudo generar el recibo:',e)
+      alert(`No se pudo generar el recibo: ${e instanceof Error?e.message:String(e)}`)
+    } finally {setDescargandoRecibo(null)}
+  }
+
   useEffect(() => {
     if (!clienteId) return
 
     cargarCliente(clienteId)
     cargarPagos(clienteId)
-  }, [clienteId, cargarCliente, cargarPagos])
+    cargarRecibos(clienteId)
+  }, [clienteId, cargarCliente, cargarPagos, cargarRecibos])
 
   function limpiarFiltros() {
     setFiltros({ desde: '', hasta: '', venta_id: '' })
@@ -400,6 +465,28 @@ function AbonosClienteInner() {
         </button>
       </div>
 
+      <div className="border rounded p-4 bg-white mb-4 text-sm">
+        <div className="font-semibold mb-2">Recibos de abonos registrados con el nuevo sistema</div>
+        <p className="text-xs text-gray-600 mb-2">Un mismo abono puede haberse distribuido entre varias ventas; se emite un solo recibo con su folio y desglose.</p>
+        {recibosVisibles.length === 0 ? (
+          <div className="text-gray-500 text-xs">Aún no hay comprobantes nuevos. Los abonos históricos siguen en la tabla inferior y también tienen opción de PDF.</div>
+        ) : (
+          <div className="max-h-48 overflow-auto space-y-2">
+            {recibosVisibles.map(r=>(
+              <div key={r.id} className="border rounded p-2 flex flex-wrap items-center justify-between gap-2">
+                <div><b>AB-{r.id}</b> · {r.fecha} · <b>{formatoQ(r.monto)}</b>
+                  <span className="text-gray-600"> · Saldo posterior: {formatoQ(r.saldo_despues)}</span></div>
+                <button disabled={descargandoRecibo!==null} className="bg-emerald-700 text-white rounded px-3 py-1 text-xs disabled:opacity-60"
+                  onClick={() => imprimirRecibo({id:0,cliente_id:clienteId,fecha:r.fecha,monto:r.monto,venta_id:null,
+                    metodo_pago_id:null,documento:r.documento,observaciones:null,user_id:null,created_at:null},r.id)}>
+                  {descargandoRecibo===r.id?'Preparando…':'Recibo PDF / imprimir'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       <div className="border rounded p-4 bg-white mb-4">
         <div className="font-semibold mb-3">Filtros</div>
 
@@ -483,19 +570,20 @@ function AbonosClienteInner() {
               <th className="p-2 text-left">Documento</th>
               <th className="p-2 text-left">Registró</th>
               <th className="p-2 text-left">Observaciones</th>
+              <th className="p-2 text-left">Recibo</th>
             </tr>
           </thead>
 
           <tbody>
             {loading ? (
               <tr>
-                <td className="p-4 text-gray-500" colSpan={10}>
+                <td className="p-4 text-gray-500" colSpan={11}>
                   Cargando abonos…
                 </td>
               </tr>
             ) : pagosFiltrados.length === 0 ? (
               <tr>
-                <td className="p-4 text-gray-500" colSpan={10}>
+                <td className="p-4 text-gray-500" colSpan={11}>
                   No hay abonos para este cliente con los filtros seleccionados.
                 </td>
               </tr>
@@ -516,6 +604,14 @@ function AbonosClienteInner() {
                   <td className="p-2">{p.documento || '—'}</td>
                   <td className="p-2">{p.user_id ? usuarios[p.user_id] || p.user_id : '—'}</td>
                   <td className="p-2">{p.observaciones || '—'}</td>
+                  <td className="p-2">
+                    <button className="bg-emerald-700 text-white rounded px-2 py-1 text-xs whitespace-nowrap disabled:opacity-60"
+                      disabled={descargandoRecibo!==null}
+                      onClick={() => imprimirRecibo(p,reciboPorPago[p.id])}>
+                      {descargandoRecibo === (reciboPorPago[p.id] || -p.id) ? 'Preparando…' :
+                        reciboPorPago[p.id] ? `PDF AB-${reciboPorPago[p.id]}` : 'PDF histórico'}
+                    </button>
+                  </td>
                 </tr>
               ))
             )}
