@@ -1,6 +1,6 @@
 'use client'
 
-import { Suspense, useEffect, useMemo, useState, useCallback } from 'react'
+import { Suspense, useEffect, useMemo, useState, useCallback, useRef } from 'react'
 import Image from 'next/image'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
@@ -9,6 +9,7 @@ import autoTable from 'jspdf-autotable'
 import { supabase } from '@/lib/supabaseClient'
 import { calcularSaldoVenta, distribuirAbonosGenerales, esMetodoPendiente, redondearCentavos, esCobroAutomaticoDeDetalle } from '@/lib/ventasSaldos'
 import { obtenerAbonosGeneralesPorCliente } from '@/lib/ventasPagosGenerales'
+import { descargarReciboAbono, leerReciboAbono } from '@/lib/ventasRecibosAbono'
 
 export const dynamic = 'force-dynamic'
 
@@ -171,11 +172,15 @@ function VistaDeudasClienteInner() {
   const [loading, setLoading] = useState(false)
   const [loadingPago, setLoadingPago] = useState(false)
   const [generando, setGenerando] = useState(false)
+  const [fechaDesde, setFechaDesde] = useState('')
+  const [fechaHasta, setFechaHasta] = useState('')
+  const [mensajeRegistro, setMensajeRegistro] = useState('')
+  const solicitudRef = useRef<string | null>(null)
 
   const [pago, setPago] = useState({
     modo: 'auto' as 'auto' | 'venta',
     venta_id: '' as string | number,
-    fecha: new Date().toISOString().slice(0, 10),
+    fecha: (() => { const d=new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}` })(),
     metodo_pago_id: '' as string | number,
     monto: '' as string,
     documento: '',
@@ -193,6 +198,17 @@ function VistaDeudasClienteInner() {
       tSal: round2(tSal),
     }
   }, [ventas])
+
+  // El filtro NO reasigna pagos: los saldos ya fueron calculados sobre
+  // todas las ventas y todos los abonos del cliente, sin recortarlos por fecha.
+  const ventasFiltradas = useMemo(() => ventas.filter((v) =>
+    (!fechaDesde || v.fecha >= fechaDesde) && (!fechaHasta || v.fecha <= fechaHasta)
+  ), [ventas, fechaDesde, fechaHasta])
+  const totalesFiltro = useMemo(() => ({
+    tCred: round2(ventasFiltradas.reduce((n,v) => n+v.credito,0)),
+    tAbo: round2(ventasFiltradas.reduce((n,v) => n+v.abonado,0)),
+    tSal: round2(ventasFiltradas.reduce((n,v) => n+v.saldo,0)),
+  }), [ventasFiltradas])
 
   const cargarCliente = useCallback(async (id: number) => {
     const { data, error } = await supabase
@@ -437,142 +453,82 @@ function VistaDeudasClienteInner() {
   }, [ventas, cargarDetalles])
 
   async function registrarPago() {
-    if (!clienteId) return
-
-    const monto = toNum(pago.monto)
-
-    if (!monto || monto <= 0) {
-      alert('Ingresa un monto válido.')
-      return
+    if (!clienteId || loadingPago) return
+    const monto = Number(pago.monto)
+    if (!Number.isFinite(monto) || monto <= 0 || round2(monto) !== monto) {
+      alert('Ingresa un monto mayor que cero, con máximo dos decimales.'); return
     }
+    if (!pago.fecha) { alert('Selecciona la fecha del abono.'); return }
+    if (!pago.metodo_pago_id) { alert('Selecciona el método de pago.'); return }
 
-    if (!pago.metodo_pago_id) {
-      alert('Selecciona un método de pago.')
-      return
+    const ventasConSaldo = ventas.filter((v) => v.saldo > 0 && !v.requiereRevision)
+    if (ventasConSaldo.length === 0) { alert('No hay ventas con saldo disponible.'); return }
+    const aplicaciones: { venta_id: number, monto: number }[] = []
+    let restante = round2(monto)
+    if (pago.modo === 'venta') {
+      const elegida = ventasConSaldo.find(v => v.venta_id === Number(pago.venta_id))
+      if (!elegida) { alert('Selecciona una venta con saldo.'); return }
+      if (restante > elegida.saldo + 0.001) {
+        alert(`El monto supera el saldo de esa venta (${formatoQ(elegida.saldo)}).`); return
+      }
+      aplicaciones.push({ venta_id: elegida.venta_id, monto: restante })
+    } else {
+      for (const v of ventasConSaldo) {
+        if (restante <= 0) break
+        const aplicar = round2(Math.min(v.saldo, restante))
+        if (aplicar > 0) aplicaciones.push({ venta_id: v.venta_id, monto: aplicar })
+        restante = round2(restante-aplicar)
+      }
+      if (restante > 0) {
+        alert(`El abono supera el saldo del cliente en ${formatoQ(restante)}.`); return
+      }
     }
+    if (aplicaciones.length === 0) { alert('El abono no tiene ventas a las que aplicarse.'); return }
 
     setLoadingPago(true)
-
+    setMensajeRegistro('')
+    let reciboId: number | null = null
     try {
-      const { data: auth } = await supabase.auth.getUser()
-      const user_id = auth?.user?.id || null
-
-      const fecha = pago.fecha
-      const metodo_pago_id = Number(pago.metodo_pago_id)
-      const documento = pago.documento || null
-      const observaciones = pago.observaciones || null
-
-      // No registrar un segundo abono sobre ventas ya pagadas de contado.
-      const ventasConSaldo = ventas.filter((v) => v.saldo > 0 && !v.requiereRevision)
-
-      if (ventasConSaldo.length === 0) {
-        alert('No hay ventas con saldo para este cliente.')
-        return
+      // ID permanente durante reintentos de la misma operación: previene abonos
+      // duplicados ante pérdida de conexión justo después de guardar.
+      if (!solicitudRef.current) solicitudRef.current = crypto.randomUUID()
+      const { data, error } = await supabase.rpc('ventas_registrar_abono_con_recibo', {
+        p_solicitud_id: solicitudRef.current,
+        p_cliente_id: clienteId,
+        p_fecha: pago.fecha,
+        p_modo: pago.modo === 'venta' ? 'VENTA' : 'AUTO',
+        p_metodo_pago_id: Number(pago.metodo_pago_id),
+        p_documento: pago.documento.trim() || null,
+        p_observaciones: pago.observaciones.trim() || null,
+        p_monto: round2(monto),
+        p_aplicaciones: aplicaciones,
+      })
+      if (error) throw new Error(error.message)
+      reciboId = Number(data)
+      if (!Number.isInteger(reciboId) || reciboId <= 0) {
+        throw new Error('Supabase no devolvió un folio válido. Revisa el historial antes de repetir la operación.')
       }
-
-      const inserts: any[] = []
-      let restante = monto
-
-      if (pago.modo === 'venta') {
-        const vId = Number(pago.venta_id)
-
-        if (!vId) {
-          alert('Selecciona una venta para aplicar el abono.')
-          return
-        }
-
-        const v = ventasConSaldo.find((x) => x.venta_id === vId)
-
-        if (!v) {
-          alert('La venta seleccionada no tiene saldo.')
-          return
-        }
-
-        if (restante > v.saldo + 0.009) {
-          alert(`El monto indicado supera el saldo de la venta (${formatoQ(v.saldo)}). No se registró ningún abono.`)
-          return
-        }
-        const aplicar = Math.min(v.saldo, restante)
-
-        inserts.push({
-          cliente_id: clienteId,
-          venta_id: v.venta_id,
-          fecha,
-          metodo_pago_id,
-          monto: aplicar,
-          documento,
-          observaciones,
-          user_id,
-        })
-      } else {
-        for (const v of ventasConSaldo) {
-          if (restante <= 0) break
-
-          const aplicar = Math.min(v.saldo, restante)
-
-          inserts.push({
-            cliente_id: clienteId,
-            venta_id: v.venta_id,
-            fecha,
-            metodo_pago_id,
-            monto: aplicar,
-            documento,
-            observaciones,
-            user_id,
-          })
-
-          restante -= aplicar
-        }
-      }
-
-      if (pago.modo === 'auto' && restante > 0.009) {
-        alert(`El monto supera el saldo disponible en ${formatoQ(restante)}. No se registró ningún abono.`)
-        return
-      }
-
-      if (inserts.length === 0) {
-        alert('No fue posible aplicar el abono al saldo.')
-        return
-      }
-
-      const { error: insErr } = await supabase.from('pagos_venta').insert(inserts)
-      if (insErr) throw insErr
-
-      const ventasAplicadas = Array.from(
-        new Set(inserts.map((x) => Number(x.venta_id)).filter((x) => Number.isFinite(x) && x > 0))
-      )
-
-      // Refuerzo del trigger SQL: al quedar saldada una venta individual,
-      // cambia sus detalles de Pendiente de Pago al método usado en este abono.
-      for (const ventaIdAplicada of ventasAplicadas) {
-        const { error: syncErr } = await supabase.rpc('ventas_sincronizar_estado_pago', {
-          p_venta_id: ventaIdAplicada,
-          p_metodo_pago_id: metodo_pago_id,
-          p_documento: documento,
-        })
-
-        if (syncErr) {
-          console.warn('No se pudo sincronizar estado de venta saldada:', syncErr)
-        }
-      }
-
-      alert('Pago registrado correctamente.')
-
-      setPago((p) => ({
-        ...p,
-        monto: '',
-        documento: '',
-        observaciones: '',
-        venta_id: '',
-      }))
-
-      await cargarVentasCredito(clienteId)
-    } catch (e: any) {
-      console.error(e)
-      alert(`Error al registrar el pago: ${e?.message ?? e}`)
-    } finally {
+      // Desde aquí la operación ha sido CONFIRMADA en la base de datos.
+      solicitudRef.current = null
+      setPago((p) => ({ ...p, monto: '', documento: '', observaciones: '', venta_id: '' }))
+      setMensajeRegistro(`Abono registrado con folio AB-${reciboId}.`)
+    } catch (e: unknown) {
+      console.error('No se confirmó el registro del abono:', e)
+      alert(`No se confirmó el abono: ${e instanceof Error ? e.message : String(e)}. Si hubo un corte de conexión, reintenta sin cambiar los datos; el folio de solicitud evita duplicaciones.`)
       setLoadingPago(false)
+      return
     }
+
+    // Fallos de lectura o descarga no revierten un abono YA GUARDADO.
+    try {
+      const comprobante = await leerReciboAbono(reciboId, cliente.nombre || `Cliente #${clienteId}`, cliente.nit)
+      await descargarReciboAbono(comprobante)
+      setMensajeRegistro(`Abono AB-${reciboId} guardado. Recibo PDF descargado; disponible también en Ver abonos.`)
+    } catch (e) {
+      console.error('Abono guardado; no se pudo descargar el recibo:', e)
+      setMensajeRegistro(`Abono AB-${reciboId} guardado correctamente. No se pudo descargar el PDF; recupéralo desde «Ver abonos». NO registres otro abono.`)
+    }
+    try { await cargarVentasCredito(clienteId) } finally { setLoadingPago(false) }
   }
 
   async function generarPDF() {
@@ -596,14 +552,15 @@ function VistaDeudasClienteInner() {
       doc.setFontSize(10)
       doc.text(`Cliente: ${cliente.nombre || `Cliente #${clienteId}`}`, 14, 41)
       doc.text(`NIT: ${cliente.nit || '—'}`, 14, 46)
+      doc.text(`Ventas del: ${fechaDesde || 'Inicio'} al ${fechaHasta || 'sin límite'}`, 14, 51)
 
       autoTable(doc, {
-        startY: 52,
+        startY: 57,
         head: [['Resumen', 'Valor']],
         body: [
-          ['Total crédito histórico pendiente', formatoQ(totales.tCred)],
-          ['Total abonado aplicado', formatoQ(totales.tAbo)],
-          ['Saldo pendiente actual', formatoQ(totales.tSal)],
+          ['Crédito de ventas en rango con saldo', formatoQ(totalesFiltro.tCred)],
+          ['Abonado a esas ventas', formatoQ(totalesFiltro.tAbo)],
+          ['Saldo pendiente ACTUAL del rango', formatoQ(totalesFiltro.tSal)],
         ],
         theme: 'grid',
         styles: {
@@ -625,7 +582,7 @@ function VistaDeudasClienteInner() {
       autoTable(doc, {
         startY: y,
         head: [['Venta', 'Fecha', 'Crédito', 'Abonado', 'Saldo']],
-        body: ventas.map((v) => [
+        body: ventasFiltradas.map((v) => [
           `#${v.venta_id}`,
           v.fecha,
           formatoQ(v.credito),
@@ -690,10 +647,40 @@ function VistaDeudasClienteInner() {
         <button
           onClick={generarPDF}
           className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded text-sm disabled:opacity-60"
-          disabled={generando || ventas.length === 0}
+          disabled={generando || ventasFiltradas.length === 0}
         >
           {generando ? 'Generando…' : '📄 Reporte PDF'}
         </button>
+      </div>
+
+      <div className="border rounded p-4 bg-white mb-4 text-sm">
+        <div className="font-semibold mb-2">Consultar deuda según fecha de venta</div>
+        <div className="flex flex-wrap gap-3 items-end">
+          <label className="text-xs font-semibold">Desde
+            <input type="date" className="block border rounded p-2 mt-1"
+              value={fechaDesde} onChange={(e) => setFechaDesde(e.target.value)} />
+          </label>
+          <label className="text-xs font-semibold">Hasta
+            <input type="date" className="block border rounded p-2 mt-1"
+              value={fechaHasta} onChange={(e) => setFechaHasta(e.target.value)} />
+          </label>
+          <button className="bg-slate-600 text-white rounded px-3 py-2 text-xs"
+            onClick={() => {setFechaDesde('');setFechaHasta('')}}>Todo el historial</button>
+          <button className="bg-sky-700 text-white rounded px-3 py-2 text-xs"
+            onClick={() => {
+              const d=new Date(), y=d.getFullYear(), m=String(d.getMonth()+1).padStart(2,'0')
+              setFechaDesde(`${y}-${m}-01`);setFechaHasta(`${y}-${m}-${String(d.getDate()).padStart(2,'0')}`)
+            }}>Mes actual</button>
+        </div>
+        {fechaDesde && fechaHasta && fechaDesde > fechaHasta &&
+          <p className="mt-2 text-red-700">La fecha inicial es posterior a la fecha final.</p>}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
+          <div className="border p-2 rounded">Ventas pendientes en rango<br/><b>{ventasFiltradas.length}</b></div>
+          <div className="border p-2 rounded">Crédito<br/><b>{formatoQ(totalesFiltro.tCred)}</b></div>
+          <div className="border p-2 rounded">Abonado<br/><b>{formatoQ(totalesFiltro.tAbo)}</b></div>
+          <div className="border p-2 rounded">Saldo actual del rango<br/><b>{formatoQ(totalesFiltro.tSal)}</b></div>
+        </div>
+        <p className="text-xs text-gray-600 mt-2">El rango selecciona ventas por su fecha. El saldo es el <b>pendiente actual</b> de esas ventas, no el saldo histórico a una fecha pasada. Los abonos generales conservan su distribución sobre todo el historial.</p>
       </div>
 
       <div className="border rounded p-4 bg-white mb-4">
@@ -757,7 +744,7 @@ function VistaDeudasClienteInner() {
                 onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setPago((p) => ({ ...p, venta_id: e.target.value }))}
               >
                 <option value="">— Selecciona una venta —</option>
-                {ventas.map((v) => (
+                {ventasFiltradas.map((v) => (
                   <option key={v.venta_id} value={v.venta_id}>
                     #{v.venta_id} | {v.fecha} | saldo {formatoQ(v.saldo)}
                   </option>
@@ -796,6 +783,10 @@ function VistaDeudasClienteInner() {
           </div>
         </div>
 
+        <p className="text-xs text-gray-600 mt-3">Un abono automático se aplica siempre a las deudas más antiguas de <b>todo el cliente</b>, incluso cuando hay un rango de fechas en la consulta. Para abonar a una venta concreta, selecciona «Sólo una venta».</p>
+        {mensajeRegistro && <div className="mt-3 border rounded p-2 bg-emerald-50 text-emerald-900 text-sm" role="status">{mensajeRegistro}
+          <Link className="underline ml-2" href={`/ventas/saldos/abonos?cliente_id=${clienteId}&nombre=${encodeURIComponent(cliente.nombre)}`}>Ver abonos y recibos</Link>
+        </div>}
         <div className="mt-3">
           <button
             disabled={loadingPago || loading}
@@ -807,8 +798,8 @@ function VistaDeudasClienteInner() {
         </div>
 
         <div className="mt-4 border rounded p-3 bg-gray-50 text-sm">
-          <div>Total crédito histórico pendiente: {formatoQ(totales.tCred)}</div>
-          <div>Total abonado aplicado: {formatoQ(totales.tAbo)}</div>
+          <div>Crédito de las ventas que siguen pendientes: {formatoQ(totales.tCred)}</div>
+          <div>Abonado a esas ventas: {formatoQ(totales.tAbo)}</div>
           <div>Saldo pendiente: {formatoQ(totales.tSal)}</div>
           {ventas.some((v) => v.requiereRevision) && (
             <div className="mt-2 text-amber-900 font-semibold">
@@ -840,14 +831,14 @@ function VistaDeudasClienteInner() {
                   Cargando…
                 </td>
               </tr>
-            ) : ventas.length === 0 ? (
+            ) : ventasFiltradas.length === 0 ? (
               <tr>
                 <td className="p-4 text-gray-500" colSpan={5}>
                   Este cliente no tiene ventas con saldo pendiente.
                 </td>
               </tr>
             ) : (
-              ventas.map((v) => (
+              ventasFiltradas.map((v) => (
                 <tr key={v.venta_id} className="border-t">
                   <td className="p-2">
                     #{v.venta_id}
@@ -864,9 +855,9 @@ function VistaDeudasClienteInner() {
         </table>
       </div>
 
-      {ventas.length > 0 && (
+      {ventasFiltradas.length > 0 && (
         <div className="space-y-4">
-          {ventas.map((v) => (
+          {ventasFiltradas.map((v) => (
             <div key={`det-${v.venta_id}`} className="border rounded bg-gray-50 p-3">
               <h3 className="font-semibold mb-2 text-sm">Detalles de la venta #{v.venta_id}</h3>
 
