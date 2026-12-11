@@ -421,6 +421,12 @@ export default function InventarioPage() {
 
         <div className="flex flex-wrap gap-2">
           <Link
+            href="/inventario/control-diario"
+            className="inline-flex items-center gap-2 bg-indigo-700 text-white px-4 py-2 rounded"
+          >
+            Control diario de ventas
+          </Link>
+          <Link
             href="/inventario/movimientos-manuales"
             className="inline-flex items-center gap-2 bg-emerald-700 text-white px-4 py-2 rounded"
           >
