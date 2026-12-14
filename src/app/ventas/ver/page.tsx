@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import Image from 'next/image'
 import { supabase } from '@/lib/supabaseClient'
+import { leerReciboAbono, descargarReciboAbono } from '@/lib/ventasRecibosAbono'
 
 /* ─────────────────────── Tipos ─────────────────────── */
 type Filtros = {
@@ -71,6 +72,26 @@ const calcImporte = (cant: unknown, precio: unknown) => round2(toNum(cant) * toN
 // esa relación se hace únicamente mediante producto_id.
 const normalizarNombre = (valor: string | null | undefined) =>
   (valor || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase('es')
+
+// La conversión de crédito a contado necesita un abono real.
+const metodoEsPendiente = (id: number | null, formas: ReadonlyArray<{ id: number; metodo: string }>) => {
+  if (id === null) return true
+  const nombre = formas.find((f) => Number(f.id) === id)?.metodo
+  return !nombre || nombre.toLocaleLowerCase('es').includes('pendiente')
+}
+
+const fechaLocalHoy = () => {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+const fechaRealValida = (fecha: string) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return false
+  const d = new Date(`${fecha}T12:00:00`)
+  return !Number.isNaN(d.getTime()) &&
+    `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}` === fecha
+}
+
 
 const cloneDetalles = (src: Record<number, Detalle[]>) => {
   const out: Record<number, Detalle[]> = {}
@@ -143,6 +164,8 @@ export default function VerVentas() {
   // Solo la búsqueda más reciente puede publicar resultados.
   const solicitudActiva = useRef(0)
   const permitirIdDeUrl = useRef(true)
+  // Mantener el mismo UUID si se pierde la respuesta de red durante un cobro.
+  const cobroEnCursoRef = useRef<{ clave: string; solicitud: string; fecha: string } | null>(null)
 
   const marcarPendiente = (ventaId: number, val: boolean) => {
     setVentasConPendientes((prev) => ({ ...prev, [ventaId]: val }))
@@ -571,7 +594,48 @@ export default function VerVentas() {
     if (msg) return alert(msg)
     if (errorProductos) return alert(errorProductos)
 
+    // Solo las conversiones de un detalle EXISTENTE de Pendiente a pagado
+    // requieren el RPC adicional. Otras ediciones conservan su camino anterior.
+    const original = (detallesOriginal[ventaId] || []).find((d) => d.id === det.id)
+    const registrarCobro = Boolean(
+      original && metodoEsPendiente(original.forma_pago_id, formasPago)
+      && !metodoEsPendiente(det.forma_pago_id, formasPago)
+    )
+    let fechaCobro: string | null = null
+    let idSolicitud: string | null = null
+    if (registrarCobro) {
+      const monto = calcImporte(det.cantidad, det.precio_unitario)
+      if (monto <= 0) return alert('El importe debe ser positivo para registrar un cobro.')
+      const clave = `${ventaId}:${det.id}:${monto}:${det.forma_pago_id}:${det.documento || ''}`
+      // Si hubo un error de red, un reintento usa el mismo UUID y la misma fecha.
+      const anterior = cobroEnCursoRef.current
+      const elegida = anterior?.clave === clave
+        ? anterior.fecha
+        : window.prompt('Fecha real en que se recibió el pago (AAAA-MM-DD):', fechaLocalHoy())
+      if (elegida === null) return
+      fechaCobro = elegida.trim()
+      if (!fechaRealValida(fechaCobro) || fechaCobro > fechaLocalHoy()) {
+        alert('Indica una fecha real válida (no futura), con formato AAAA-MM-DD.')
+        return
+      }
+      const fechaVenta = ventas.find((v) => v.id === ventaId)?.fecha
+      if (fechaVenta && fechaCobro < fechaVenta) {
+        alert(`La fecha del abono no puede ser anterior a la venta (${fechaVenta}).`)
+        return
+      }
+      const metodo = formasPago.find((f) => Number(f.id) === det.forma_pago_id)?.metodo || 'método seleccionado'
+      if (!window.confirm(
+        `Venta #${ventaId}, detalle #${det.id}\n` +
+        `Registrar cobro por Q${monto.toFixed(2)}\n` +
+        `Fecha: ${fechaCobro}\nForma: ${metodo}\n\n` +
+        'Se guardará el cambio y un abono AB- en una misma operación. ¿Confirmas que el dinero fue recibido?'
+      )) return
+      idSolicitud = anterior?.clave === clave ? anterior.solicitud : crypto.randomUUID()
+      cobroEnCursoRef.current = { clave, solicitud: idSolicitud, fecha: fechaCobro }
+    }
+
     setGuardandoDetalleId(det.id)
+    let cobroConfirmado = 0
     try {
       const prod = productos.find((p) => p.id === det.producto_id) || det.productos
       const conceptoFinal = prod?.control_inventario
@@ -579,7 +643,7 @@ export default function VerVentas() {
         : (det.concepto || '').trim() || (prod?.nombre || '').trim()
       if (!conceptoFinal) throw new Error('Selecciona un producto o concepto válido.')
 
-      const { data, error } = await supabase.rpc('ventas_guardar_detalle_seguro', {
+      const argumentos = {
         p_venta_id: ventaId,
         p_detalle_id: esDetalleNuevo(det) ? null : det.id,
         p_producto_id: det.producto_id,
@@ -588,12 +652,31 @@ export default function VerVentas() {
         p_precio_unitario: toNum(det.precio_unitario),
         p_forma_pago_id: det.forma_pago_id,
         p_documento: (det.documento || '').trim() || null,
-      }).single()
+      }
+      // El RPC nuevo registra en una misma transacción la edición + pagos_venta
+      // + recibo AB-, evitando ventas pagadas con Q0 en el historial.
+      const { data, error } = registrarCobro
+        ? await supabase.rpc('ventas_guardar_detalle_con_abono', {
+            ...argumentos,
+            p_detalle_id: det.id,
+            p_fecha_pago: fechaCobro!,
+            p_solicitud_id: idSolicitud!,
+          }).single()
+        : await supabase.rpc('ventas_guardar_detalle_seguro', argumentos).single()
       if (error) throw new Error(error.message)
 
-      const resultado = data as { detalle_id: number; total_venta: number } | null
+      const resultado = data as { detalle_id: number; total_venta: number; recibo_id?: number } | null
       const nuevoId = Number(resultado?.detalle_id || 0)
       if (!nuevoId) throw new Error('El servidor no confirmó el ID del detalle guardado.')
+      const reciboCobro = registrarCobro ? Number(resultado?.recibo_id || 0) : 0
+      if (registrarCobro && !reciboCobro) {
+        throw new Error('La operación regresó sin número de recibo. Revisa historial antes de repetir.')
+      }
+      // Ya confirmado en BD: un fallo posterior de PDF/lectura NO crea nuevo abono.
+      if (registrarCobro) {
+        cobroConfirmado = reciboCobro
+        cobroEnCursoRef.current = null
+      }
 
       // Se relee lo que quedó efectivamente escrito en la base, no lo que
       // mostraba el formulario antes de confirmar.
@@ -626,10 +709,30 @@ export default function VerVentas() {
         ? { ...v, cantidad: Number(resultado?.total_venta || 0) }
         : v))
       marcarPendiente(ventaId, otrosPendientes)
-      setMensaje(`Detalle #${nuevoId} guardado. Producto, concepto e inventario sincronizados en Supabase.`)
+      if (registrarCobro && reciboCobro) {
+        const venta = ventas.find((v) => v.id === ventaId)
+        setMensaje(`Detalle #${nuevoId} actualizado y abono AB-${reciboCobro} registrado. Aparece en el historial de abonos del cliente.`)
+        try {
+          const recibo = await leerReciboAbono(reciboCobro,
+            venta?.clientes?.nombre || `Cliente de venta #${ventaId}`,
+            venta?.clientes?.nit || null)
+          await descargarReciboAbono(recibo)
+          setMensaje(`Venta #${ventaId}: abono AB-${reciboCobro} guardado y PDF descargado. También aparece en Historial de abonos.`)
+        } catch (errorPdf) {
+          console.error('Abono confirmado, no se pudo descargar el recibo:', errorPdf)
+          setMensaje(`Venta #${ventaId}: abono AB-${reciboCobro} GUARDADO. No se pudo descargar el PDF, pero puedes recuperarlo desde Historial de abonos. NO lo registres otra vez.`)
+        }
+      } else {
+        setMensaje(`Detalle #${nuevoId} guardado. Producto, concepto e inventario sincronizados en Supabase.`)
+      }
     } catch (error) {
       const motivo = error instanceof Error ? error.message : 'Error desconocido'
-      alert(`No se pudo completar el guardado. ${motivo}`)
+      if (cobroConfirmado > 0) {
+        alert(`El abono AB-${cobroConfirmado} SÍ SE GUARDÓ, pero falló la lectura posterior: ${motivo}. NO vuelvas a registrarlo. Actualiza la página y revisa Historial de abonos.`)
+      } else {
+        alert(`No se pudo confirmar el guardado. ${motivo}` +
+          (registrarCobro ? '\nSi hubo pérdida de conexión, revisa el historial antes de intentar de nuevo: el identificador del cobro evita duplicados.' : ''))
+      }
       console.error(error)
     } finally {
       setGuardandoDetalleId(null)
@@ -1115,6 +1218,13 @@ export default function VerVentas() {
                           </option>
                         ))}
                       </select>
+                      {(detallesOriginal[v.id] || []).some((x) =>
+                        x.id === d.id && metodoEsPendiente(x.forma_pago_id, formasPago)
+                      ) && !metodoEsPendiente(d.forma_pago_id, formasPago) ? (
+                        <div className="text-xs text-blue-800 mt-1 max-w-44">
+                          Al guardar se pedirá fecha y se registrará el abono en el historial.
+                        </div>
+                      ) : null}
                     </td>
 
                     <td className="p-2">
