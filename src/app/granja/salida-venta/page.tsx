@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { supabase } from '@/lib/supabaseClient'
+import { descargarReciboVentaGranjaCreada } from '@/lib/granjaReciboVenta'
 
 type Ubicacion = {
   id: number
@@ -301,6 +302,8 @@ export default function SalidaVentaPage() {
       const multiFolio = await obtenerSiguienteFolioMulti()
       const multiCodigo = codigoMulti(multiFolio)
 
+      const idsGuardados: number[] = []
+
       let restoPeso = pesoLbTotal
       let restoTotal = total
       let restoPagado = pagadoTotal
@@ -379,12 +382,28 @@ export default function SalidaVentaPage() {
           )
           return
         }
+
+        // Solo contar tramos con venta y movimiento confirmados.
+        idsGuardados.push(ventaId)
       }
 
-      alert(`Venta multitramo guardada correctamente con código ${multiCodigo}.`)
+      // Generar un único recibo para todos los tramos, exclusivamente después
+      // de confirmar tanto las ventas como sus movimientos de inventario.
+      let errorPDF = ''
+      try {
+        await descargarReciboVentaGranjaCreada(multiId, multiFolio, idsGuardados)
+      } catch (pdfError) {
+        console.error('Venta guardada, pero no se pudo descargar el recibo PDF', pdfError)
+        errorPDF = pdfError instanceof Error ? pdfError.message : 'Error desconocido'
+      }
 
       limpiar()
       await cargarVentasRecientes()
+
+      alert(errorPDF
+        ? `Venta ${multiCodigo} guardada correctamente, pero no se pudo descargar el recibo PDF: ${errorPDF}. Puedes descargarlo desde Granja > Reportes > Ventas.`
+        : `Venta ${multiCodigo} guardada correctamente. Se solicitó la descarga automática del recibo PDF.`
+      )
     } catch (error) {
       console.error(error)
 
@@ -613,6 +632,10 @@ export default function SalidaVentaPage() {
             />
           </div>
 
+          <p className="mb-3 text-xs text-gray-600">
+            Al guardar correctamente, se descargará un único recibo PDF con todos los tramos.
+          </p>
+
           <div className="flex gap-2">
             <button
               type="button"
@@ -620,7 +643,7 @@ export default function SalidaVentaPage() {
               disabled={saving}
               className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white px-4 py-2 rounded"
             >
-              {saving ? 'Guardando...' : 'Guardar venta'}
+              {saving ? 'Guardando y preparando recibo...' : 'Guardar venta'}
             </button>
 
             <button
