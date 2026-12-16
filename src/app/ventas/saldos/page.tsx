@@ -6,7 +6,7 @@ import Image from 'next/image'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { supabase } from '@/lib/supabaseClient'
-import { calcularSaldoVenta, distribuirAbonosGenerales, esMetodoPendiente, esCobroAutomaticoDeDetalle } from '@/lib/ventasSaldos'
+import { calcularSaldoVenta, distribuirAbonosGenerales, esMetodoPendiente, esCobroAutomaticoDeDetalle, esCobroDeDetalleConvertido, ReferenciaDetallePago } from '@/lib/ventasSaldos'
 import { obtenerAbonosGeneralesPorCliente } from '@/lib/ventasPagosGenerales'
 
 type Cliente = {
@@ -278,6 +278,16 @@ export default function SaldosPorClientePage() {
         porVenta[ventaId].tienePendiente = porVenta[ventaId].tienePendiente || esPendiente
       }
 
+      const detallesPorId = new Map<number, ReferenciaDetallePago>()
+      for (const d of detallesRows || []) {
+        const forma = Array.isArray(d.forma_pago) ? d.forma_pago[0] : d.forma_pago
+        detallesPorId.set(Number(d.id), {
+          id:Number(d.id),venta_id:Number(d.venta_id),importe:Number(d.importe),
+          forma_pago_id:d.forma_pago_id == null ? null : Number(d.forma_pago_id),
+          metodo:forma?.metodo || null,
+        })
+      }
+
       const ventasIds = Object.keys(porVenta).map(Number)
 
       if (ventasIds.length > 0) {
@@ -290,7 +300,7 @@ export default function SaldosPorClientePage() {
           return
         } else {
           for (const pago of (pagosRows || []) as any[]) {
-            if (esCobroAutomaticoDeDetalle(pago.observaciones)) continue
+            if (esCobroAutomaticoDeDetalle(pago.observaciones) || esCobroDeDetalleConvertido(pago, detallesPorId)) continue
             const ventaId = Number(pago.venta_id)
             if (porVenta[ventaId]) {
               porVenta[ventaId].abonado += toNum(pago.monto)
