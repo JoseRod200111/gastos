@@ -7,7 +7,7 @@ import { useSearchParams } from 'next/navigation'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { supabase } from '@/lib/supabaseClient'
-import { calcularSaldoVenta, distribuirAbonosGenerales, esMetodoPendiente, redondearCentavos, esCobroAutomaticoDeDetalle } from '@/lib/ventasSaldos'
+import { calcularSaldoVenta, distribuirAbonosGenerales, esMetodoPendiente, redondearCentavos, esCobroAutomaticoDeDetalle, esCobroDeDetalleConvertido, ReferenciaDetallePago } from '@/lib/ventasSaldos'
 import { obtenerAbonosGeneralesPorCliente } from '@/lib/ventasPagosGenerales'
 import { descargarReciboAbono, leerReciboAbono } from '@/lib/ventasRecibosAbono'
 
@@ -308,6 +308,16 @@ function VistaDeudasClienteInner() {
         agg[vId].tienePendiente = agg[vId].tienePendiente || esPendiente
       }
 
+      const detallesPorId = new Map<number, ReferenciaDetallePago>()
+      for (const d of rowsDV || []) {
+        const forma = Array.isArray(d.forma_pago) ? d.forma_pago[0] : d.forma_pago
+        detallesPorId.set(Number(d.id), {
+          id:Number(d.id),venta_id:Number(d.venta_id),importe:Number(d.importe),
+          forma_pago_id:d.forma_pago_id == null ? null : Number(d.forma_pago_id),
+          metodo:forma?.metodo || null,
+        })
+      }
+
       const vIds = Object.keys(agg).map(Number)
 
       if (vIds.length > 0) {
@@ -318,7 +328,7 @@ function VistaDeudasClienteInner() {
         }
         if (!pErr) {
           for (const pr of pagosRows || []) {
-            if (esCobroAutomaticoDeDetalle((pr as any).observaciones)) continue
+            if (esCobroAutomaticoDeDetalle((pr as any).observaciones) || esCobroDeDetalleConvertido(pr as any, detallesPorId)) continue
             const ventaId = Number((pr as any).venta_id)
             const m = toNum((pr as any).monto)
 
