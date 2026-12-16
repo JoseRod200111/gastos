@@ -136,6 +136,7 @@ export default function VerVentas() {
   const [ventas, setVentas] = useState<VentaCab[]>([])
   const [detalles, setDetalles] = useState<Record<number, Detalle[]>>({})
   const [detallesOriginal, setDetallesOriginal] = useState<Record<number, Detalle[]>>({})
+  const [cabecerasOriginal, setCabecerasOriginal] = useState<Record<number, VentaCab>>({})
 
   const [empresas, setEmpresas] = useState<any[]>([])
   const [divisiones, setDivisiones] = useState<any[]>([])
@@ -165,7 +166,7 @@ export default function VerVentas() {
   const solicitudActiva = useRef(0)
   const permitirIdDeUrl = useRef(true)
   // Mantener el mismo UUID si se pierde la respuesta de red durante un cobro.
-  const cobroEnCursoRef = useRef<{ clave: string; solicitud: string; fecha: string } | null>(null)
+  const cobrosEnCursoRef = useRef<Record<string, { clave: string; solicitud: string; fecha: string }>>({})
 
   const marcarPendiente = (ventaId: number, val: boolean) => {
     setVentasConPendientes((prev) => ({ ...prev, [ventaId]: val }))
@@ -315,6 +316,7 @@ export default function VerVentas() {
       setVentas([])
       setDetalles({})
       setDetallesOriginal({})
+      setCabecerasOriginal({})
       setVentasConPendientes({})
       setLoading(false)
       return
@@ -340,6 +342,7 @@ export default function VerVentas() {
       setVentas([])
       setDetalles({})
       setDetallesOriginal({})
+      setCabecerasOriginal({})
       setVentasConPendientes({})
       if (hayFiltroFuerte) setMensaje('No se encontraron ventas con los filtros seleccionados.')
       setLoading(false)
@@ -365,6 +368,7 @@ export default function VerVentas() {
       setMensaje(`La venta sí cargó, pero hubo problema cargando detalles: ${detErr.message}`)
       setDetalles({})
       setDetallesOriginal({})
+      setCabecerasOriginal({})
       setVentas(cabList)
       setVentasConPendientes({})
       setLoading(false)
@@ -386,6 +390,7 @@ export default function VerVentas() {
 
     setDetalles(grouped)
     setDetallesOriginal(cloneDetalles(grouped))
+    setCabecerasOriginal(Object.fromEntries(cabList.map((v) => [v.id, { ...v }])))
     setVentasConPendientes({})
 
     const esBusquedaPorId = Boolean(filtrosAplicados.id?.trim())
@@ -437,74 +442,158 @@ export default function VerVentas() {
     )
   }
 
-  const guardarCabecera = async (venta: VentaCab) => {
+  const cabeceraCambiada = (v: VentaCab) => {
+    const original = cabecerasOriginal[v.id]
+    if (!original) return true
+    return v.cliente_id !== original.cliente_id || v.fecha !== original.fecha ||
+      v.empresa_id !== original.empresa_id || v.division_id !== original.division_id ||
+      (v.observaciones ?? null) !== (original.observaciones ?? null)
+  }
+
+  // Un solo botón guarda cabecera, renglones y cobros en UNA transacción.
+  // Cualquier fallo de validación, inventario o abono revierte la venta completa.
+  const guardarVentaCompleta = async (venta: VentaCab) => {
     if (guardandoCabeceraId !== null || guardandoDetalleId !== null) return
-
-    const cambiaCliente = venta.cliente_id !== venta.cliente_id_original
-    if (cambiaCliente) {
-      if (!venta.cliente_id || !clientes.some((c) => c.id === venta.cliente_id)) {
-        alert('Selecciona un cliente existente en el listado antes de guardar.')
-        return
-      }
-
-      // No guardar dos cosas distintas en medio de recargas de datos.
-      if (ventasConPendientes[venta.id]) {
-        alert('Primero guarda los detalles modificados de esta venta. Después cambia el cliente.')
-        return
-      }
-
-      const anterior = venta.clientes?.nombre || 'Sin cliente'
-      const nuevo = clientes.find((c) => c.id === venta.cliente_id)!
-      const confirmado = window.confirm(
-        `¿Trasladar la venta #${venta.id} de «${anterior}» a «${nuevo.nombre}»?\n\n` +
-        'Los saldos correspondientes pasarán al cliente nuevo y se trasladarán los pagos vinculados a esta venta. ' +
-        'Los abonos generales sin venta asignada no se moverán. La operación queda auditada.'
-      )
-      if (!confirmado) return
+    const originalCab = cabecerasOriginal[venta.id]
+    if (!originalCab) return alert('Recarga la venta antes de guardar; falta su versión original.')
+    if (venta.cliente_id == null || !clientes.some((c) => c.id === venta.cliente_id)) {
+      return alert('Selecciona un cliente existente para guardar.')
     }
+    const actuales = detalles[venta.id] || []
+    const anteriores = detallesOriginal[venta.id] || []
+    const modificados = actuales.filter((det) => {
+      const anterior = anteriores.find((x) => x.id === det.id)
+      return !anterior || !detalleEqual(det, anterior)
+    })
+    if (!cabeceraCambiada(venta) && modificados.length === 0) {
+      return setMensaje(`La venta #${venta.id} ya está guardada. No hay cambios pendientes.`)
+    }
+    if (modificados.length && errorProductos) return alert(errorProductos)
+    for (const det of modificados) {
+      const error = validarDetalle(det)
+      if (error) return alert(`Detalle ${det.id > 0 ? '#' + det.id : 'nuevo'}: ${error}`)
+      if (det.forma_pago_id !== null && !formasPago.some((f) => Number(f.id) === det.forma_pago_id)) {
+        return alert('Hay un método de pago que no existe en el catálogo.')
+      }
+    }
+    const cobros = modificados.filter((det) => {
+      const previo = anteriores.find((x) => x.id === det.id)
+      return Boolean(previo && metodoEsPendiente(previo.forma_pago_id, formasPago) &&
+        !metodoEsPendiente(det.forma_pago_id, formasPago))
+    })
+    const cambiaCliente = originalCab.cliente_id !== venta.cliente_id
+    if (cambiaCliente) {
+      const nombre = clientes.find((c) => c.id === venta.cliente_id)?.nombre || 'Cliente nuevo'
+      if (!window.confirm(
+        `Cambiar cliente de la venta #${venta.id} a «${nombre}» y guardar sus cambios?\n` +
+        'Se trasladarán los pagos vinculados y se comprobará que la operación sea segura.'
+      )) return
+    }
+    let fechaCobro: string | null = null
+    if (cobros.length) {
+      const fechaExistente = cobros.map((d) => cobrosEnCursoRef.current[`${venta.id}:${d.id}`]?.fecha)
+        .find((v) => !!v)
+      const propuesta = fechaExistente || fechaLocalHoy()
+      const elegida = window.prompt(
+        `Fecha REAL del cobro de ${cobros.length} renglón(es) de la venta #${venta.id} (AAAA-MM-DD):`,
+        propuesta
+      )
+      if (elegida === null) return
+      fechaCobro = elegida.trim()
+      if (!fechaRealValida(fechaCobro) || fechaCobro > fechaLocalHoy() || fechaCobro < venta.fecha) {
+        return alert(`Fecha de cobro inválida. Debe estar entre ${venta.fecha} y hoy.`)
+      }
+      const conceptos = cobros.map((det) => {
+        const metodo = formasPago.find((f) => Number(f.id) === det.forma_pago_id)?.metodo || 'método'
+        return `• Q${calcImporte(det.cantidad, det.precio_unitario).toFixed(2)} — ${metodo}`
+      }).join('\n')
+      if (!window.confirm(
+        `Venta #${venta.id}. Confirmar dinero REALMENTE RECIBIDO el ${fechaCobro}:\n${conceptos}\n\n` +
+        'Se guardarán todos los cambios en una sola operación y se registrará cada abono con recibo. ¿Confirmas?'
+      )) return
+    }
+
+    const payload = modificados.map((det) => {
+      const previo = anteriores.find((x) => x.id === det.id)
+      const prod = productos.find((p) => p.id === det.producto_id) || det.productos
+      const concepto = prod?.control_inventario
+        ? (prod.nombre || '').trim()
+        : (det.concepto || '').trim() || (prod?.nombre || '').trim()
+      const necesitaCobro = Boolean(previo && metodoEsPendiente(previo.forma_pago_id, formasPago)
+        && !metodoEsPendiente(det.forma_pago_id, formasPago))
+      let solicitud: string | null = null
+      if (necesitaCobro && fechaCobro) {
+        const k = `${venta.id}:${det.id}`
+        const clave = `${det.id}:${det.producto_id}:${det.cantidad}:${det.precio_unitario}:${det.forma_pago_id}:${det.documento || ''}:${fechaCobro}`
+        const anterior = cobrosEnCursoRef.current[k]
+        solicitud = anterior?.clave === clave ? anterior.solicitud : crypto.randomUUID()
+        cobrosEnCursoRef.current[k] = { clave, solicitud, fecha: fechaCobro }
+      }
+      return {
+        id: esDetalleNuevo(det) ? null : det.id,
+        producto_id: det.producto_id,
+        concepto,
+        cantidad: toNum(det.cantidad),
+        precio_unitario: toNum(det.precio_unitario),
+        forma_pago_id: det.forma_pago_id,
+        documento: det.documento,
+        solicitud_id: solicitud,
+        original: previo ? {
+          producto_id: previo.producto_id, concepto: previo.concepto,
+          cantidad: previo.cantidad, precio_unitario: previo.precio_unitario,
+          importe: previo.importe, forma_pago_id: previo.forma_pago_id,
+          documento: previo.documento,
+        } : null,
+      }
+    })
 
     setGuardandoCabeceraId(venta.id)
     try {
-      if (ventasConPendientes[venta.id]) {
-        throw new Error('Guarda primero los cambios de cada detalle. La cabecera no descarta ni guarda automáticamente los renglones pendientes.')
+      const { data, error } = await supabase.rpc('ventas_guardar_venta_completa', {
+        p_venta_id: venta.id,
+        p_cabecera_original: {
+          fecha: originalCab.fecha, empresa_id: originalCab.empresa_id,
+          division_id: originalCab.division_id, cliente_id: originalCab.cliente_id,
+          observaciones: originalCab.observaciones,
+        },
+        p_cliente_id: venta.cliente_id,
+        p_fecha: venta.fecha,
+        p_empresa_id: venta.empresa_id,
+        p_division_id: venta.division_id,
+        p_observaciones: venta.observaciones,
+        p_detalles: payload,
+        p_fecha_cobro: fechaCobro,
+      })
+      if (error) throw new Error(error.message)
+      const resultado = data as { venta_id?: number; total_venta?: number; recibos?: number[] } | null
+      if (Number(resultado?.venta_id) !== venta.id) {
+        throw new Error('La base no confirmó la venta. Revisa antes de repetir el cobro.')
       }
-
-      if (cambiaCliente) {
-        // Un único RPC hace el cambio de venta y pagos vinculados en una
-        // misma transacción; bloquea casos de abonos generales o RRHH.
-        const { error } = await supabase.rpc('ventas_cambiar_cliente_seguro', {
-          p_venta_id: venta.id,
-          p_cliente_anterior_id: venta.cliente_id_original,
-          p_cliente_nuevo_id: venta.cliente_id,
-          p_fecha: venta.fecha,
-          p_empresa_id: venta.empresa_id,
-          p_division_id: venta.division_id,
-          p_observaciones: venta.observaciones,
-        })
-        if (error) throw new Error(error.message)
-      } else {
-        // No cambiar cliente_id desde un UPDATE normal: ese cambio requiere
-        // actualizar los pagos y los saldos atómicamente mediante el RPC.
-        const { error } = await supabase
-          .from('ventas')
-          .update({
-            fecha: venta.fecha,
-            observaciones: venta.observaciones,
-            empresa_id: venta.empresa_id,
-            division_id: venta.division_id,
-          })
-          .eq('id', venta.id)
-        if (error) throw new Error(error.message)
-      }
-
+      const recibos = resultado?.recibos || []
+      // La operación SQL ya terminó: cualquier fallo posterior NO revierte los cobros.
+      cobros.forEach((det) => { delete cobrosEnCursoRef.current[`${venta.id}:${det.id}`] })
       await cargarDatos()
-      alert(cambiaCliente
-        ? 'Cliente actualizado. Venta y pagos vinculados trasladados al nuevo cliente.'
-        : 'Venta guardada')
-    } catch (e) {
-      const motivo = e instanceof Error ? e.message : 'Error desconocido'
-      alert(`No se pudo guardar la venta #${venta.id}. ${motivo}`)
-      console.error(e)
+      if (recibos.length) {
+        let pdfs = 0
+        for (const id of recibos) {
+          try {
+            const nombre = clientes.find((c) => c.id === venta.cliente_id)
+            const recibo = await leerReciboAbono(Number(id), nombre?.nombre || `Venta #${venta.id}`, nombre?.nit || null)
+            await descargarReciboAbono(recibo)
+            pdfs++
+          } catch (errorPdf) {
+            console.error('Recibo registrado, no se pudo descargar PDF',errorPdf)
+          }
+        }
+        setMensaje(`Venta #${venta.id} GUARDADA. ${recibos.length} abono(s) AB- registrados; ${pdfs} PDF(s) descargados. ${pdfs < recibos.length ? 'Recupera los PDF restantes en Historial de abonos; NO repitas el cobro.' : ''}`)
+      } else {
+        setMensaje(`Venta #${venta.id} guardada completamente en Supabase (cabecera y ${modificados.length} detalle(s)).`)
+      }
+    } catch (error) {
+      const motivo = error instanceof Error ? error.message : 'Error desconocido'
+      alert(`No se pudo confirmar la edición de la venta #${venta.id}. ${motivo}\n` +
+        (cobros.length ? 'Si se perdió la respuesta de red, REVISAR Historial de abonos y RECARGAR antes de intentar otra vez. Nunca registrar dos veces el mismo cobro.' : 'Ningún cambio debe confirmarse si falló la transacción SQL.'))
+      console.error(error)
     } finally {
       setGuardandoCabeceraId(null)
     }
@@ -586,165 +675,17 @@ export default function VerVentas() {
     return ''
   }
 
-  // El guardado es una sola operación SQL. El trigger existente de Supabase
-  // administra el inventario, sin DELETE/INSERT manual de movimientos desde React.
-  const guardarDetalle = async (ventaId: number, det: Detalle) => {
-    if (guardandoDetalleId !== null || guardandoCabeceraId !== null) return
-    const msg = validarDetalle(det)
-    if (msg) return alert(msg)
-    if (errorProductos) return alert(errorProductos)
-
-    // Solo las conversiones de un detalle EXISTENTE de Pendiente a pagado
-    // requieren el RPC adicional. Otras ediciones conservan su camino anterior.
-    const original = (detallesOriginal[ventaId] || []).find((d) => d.id === det.id)
-    const registrarCobro = Boolean(
-      original && metodoEsPendiente(original.forma_pago_id, formasPago)
-      && !metodoEsPendiente(det.forma_pago_id, formasPago)
-    )
-    let fechaCobro: string | null = null
-    let idSolicitud: string | null = null
-    if (registrarCobro) {
-      const monto = calcImporte(det.cantidad, det.precio_unitario)
-      if (monto <= 0) return alert('El importe debe ser positivo para registrar un cobro.')
-      const clave = `${ventaId}:${det.id}:${monto}:${det.forma_pago_id}:${det.documento || ''}`
-      // Si hubo un error de red, un reintento usa el mismo UUID y la misma fecha.
-      const anterior = cobroEnCursoRef.current
-      const elegida = anterior?.clave === clave
-        ? anterior.fecha
-        : window.prompt('Fecha real en que se recibió el pago (AAAA-MM-DD):', fechaLocalHoy())
-      if (elegida === null) return
-      fechaCobro = elegida.trim()
-      if (!fechaRealValida(fechaCobro) || fechaCobro > fechaLocalHoy()) {
-        alert('Indica una fecha real válida (no futura), con formato AAAA-MM-DD.')
-        return
-      }
-      const fechaVenta = ventas.find((v) => v.id === ventaId)?.fecha
-      if (fechaVenta && fechaCobro < fechaVenta) {
-        alert(`La fecha del abono no puede ser anterior a la venta (${fechaVenta}).`)
-        return
-      }
-      const metodo = formasPago.find((f) => Number(f.id) === det.forma_pago_id)?.metodo || 'método seleccionado'
-      if (!window.confirm(
-        `Venta #${ventaId}, detalle #${det.id}\n` +
-        `Registrar cobro por Q${monto.toFixed(2)}\n` +
-        `Fecha: ${fechaCobro}\nForma: ${metodo}\n\n` +
-        'Se guardará el cambio y un abono AB- en una misma operación. ¿Confirmas que el dinero fue recibido?'
-      )) return
-      idSolicitud = anterior?.clave === clave ? anterior.solicitud : crypto.randomUUID()
-      cobroEnCursoRef.current = { clave, solicitud: idSolicitud, fecha: fechaCobro }
-    }
-
-    setGuardandoDetalleId(det.id)
-    let cobroConfirmado = 0
-    try {
-      const prod = productos.find((p) => p.id === det.producto_id) || det.productos
-      const conceptoFinal = prod?.control_inventario
-        ? (prod.nombre || '').trim()
-        : (det.concepto || '').trim() || (prod?.nombre || '').trim()
-      if (!conceptoFinal) throw new Error('Selecciona un producto o concepto válido.')
-
-      const argumentos = {
-        p_venta_id: ventaId,
-        p_detalle_id: esDetalleNuevo(det) ? null : det.id,
-        p_producto_id: det.producto_id,
-        p_concepto: conceptoFinal,
-        p_cantidad: toNum(det.cantidad),
-        p_precio_unitario: toNum(det.precio_unitario),
-        p_forma_pago_id: det.forma_pago_id,
-        p_documento: (det.documento || '').trim() || null,
-      }
-      // El RPC nuevo registra en una misma transacción la edición + pagos_venta
-      // + recibo AB-, evitando ventas pagadas con Q0 en el historial.
-      const { data, error } = registrarCobro
-        ? await supabase.rpc('ventas_guardar_detalle_con_abono', {
-            ...argumentos,
-            p_detalle_id: det.id,
-            p_fecha_pago: fechaCobro!,
-            p_solicitud_id: idSolicitud!,
-          }).single()
-        : await supabase.rpc('ventas_guardar_detalle_seguro', argumentos).single()
-      if (error) throw new Error(error.message)
-
-      const resultado = data as { detalle_id: number; total_venta: number; recibo_id?: number } | null
-      const nuevoId = Number(resultado?.detalle_id || 0)
-      if (!nuevoId) throw new Error('El servidor no confirmó el ID del detalle guardado.')
-      const reciboCobro = registrarCobro ? Number(resultado?.recibo_id || 0) : 0
-      if (registrarCobro && !reciboCobro) {
-        throw new Error('La operación regresó sin número de recibo. Revisa historial antes de repetir.')
-      }
-      // Ya confirmado en BD: un fallo posterior de PDF/lectura NO crea nuevo abono.
-      if (registrarCobro) {
-        cobroConfirmado = reciboCobro
-        cobroEnCursoRef.current = null
-      }
-
-      // Se relee lo que quedó efectivamente escrito en la base, no lo que
-      // mostraba el formulario antes de confirmar.
-      const { data: guardado, error: leerError } = await supabase
-        .from(DETALLE_VENTA_TABLE)
-        .select('id,venta_id,producto_id,concepto,cantidad,precio_unitario,importe,forma_pago_id,documento,productos(id,nombre,sku,unidad,control_inventario)')
-        .eq('id', nuevoId)
-        .eq('venta_id', ventaId)
-        .single()
-      if (leerError || !guardado) {
-        throw new Error('El cambio se guardó en Supabase, pero no pudo releerse. Actualiza la página para verificar. ' + (leerError?.message || ''))
-      }
-
-      const actualizado = guardado as unknown as Detalle
-      const otrosPendientes = (detalles[ventaId] || []).some((item) => {
-        if (item.id === det.id) return false
-        const original = (detallesOriginal[ventaId] || []).find((x) => x.id === item.id)
-        return !original || !detalleEqual(item, original)
-      })
-
-      setDetalles((prev) => ({
-        ...prev,
-        [ventaId]: (prev[ventaId] || []).map((item) => item.id === det.id ? actualizado : item),
-      }))
-      setDetallesOriginal((prev) => {
-        const originales = (prev[ventaId] || []).filter((item) => item.id !== det.id && item.id !== nuevoId)
-        return { ...prev, [ventaId]: [...originales, actualizado] }
-      })
-      setVentas((prev) => prev.map((v) => v.id === ventaId
-        ? { ...v, cantidad: Number(resultado?.total_venta || 0) }
-        : v))
-      marcarPendiente(ventaId, otrosPendientes)
-      if (registrarCobro && reciboCobro) {
-        const venta = ventas.find((v) => v.id === ventaId)
-        setMensaje(`Detalle #${nuevoId} actualizado y abono AB-${reciboCobro} registrado. Aparece en el historial de abonos del cliente.`)
-        try {
-          const recibo = await leerReciboAbono(reciboCobro,
-            venta?.clientes?.nombre || `Cliente de venta #${ventaId}`,
-            venta?.clientes?.nit || null)
-          await descargarReciboAbono(recibo)
-          setMensaje(`Venta #${ventaId}: abono AB-${reciboCobro} guardado y PDF descargado. También aparece en Historial de abonos.`)
-        } catch (errorPdf) {
-          console.error('Abono confirmado, no se pudo descargar el recibo:', errorPdf)
-          setMensaje(`Venta #${ventaId}: abono AB-${reciboCobro} GUARDADO. No se pudo descargar el PDF, pero puedes recuperarlo desde Historial de abonos. NO lo registres otra vez.`)
-        }
-      } else {
-        setMensaje(`Detalle #${nuevoId} guardado. Producto, concepto e inventario sincronizados en Supabase.`)
-      }
-    } catch (error) {
-      const motivo = error instanceof Error ? error.message : 'Error desconocido'
-      if (cobroConfirmado > 0) {
-        alert(`El abono AB-${cobroConfirmado} SÍ SE GUARDÓ, pero falló la lectura posterior: ${motivo}. NO vuelvas a registrarlo. Actualiza la página y revisa Historial de abonos.`)
-      } else {
-        alert(`No se pudo confirmar el guardado. ${motivo}` +
-          (registrarCobro ? '\nSi hubo pérdida de conexión, revisa el historial antes de intentar de nuevo: el identificador del cobro evita duplicados.' : ''))
-      }
-      console.error(error)
-    } finally {
-      setGuardandoDetalleId(null)
-    }
-  }
-
   const eliminarDetalle = async (ventaId: number, detId: number) => {
     if (detId < 0) {
       quitarDetalleLocal(ventaId, detId)
       return
     }
     if (guardandoDetalleId !== null || guardandoCabeceraId !== null) return
+    const ventaActual = ventas.find((v) => v.id === ventaId)
+    if (ventasConPendientes[ventaId] || (ventaActual && cabeceraCambiada(ventaActual))) {
+      alert('Primero guarda los cambios pendientes de esta venta antes de eliminar un renglón.')
+      return
+    }
     if (!window.confirm('¿Eliminar definitivamente esta línea? El inventario se ajustará en la misma transacción.')) return
 
     setGuardandoDetalleId(detId)
@@ -774,7 +715,8 @@ export default function VerVentas() {
         <Image src="/logo.png" alt="Logo" width={160} height={64} />
       </div>
 
-      <h1 className="text-2xl font-bold mb-4">🧾 Ventas Registradas</h1>
+      <h1 className="text-2xl font-bold mb-2">🧾 Ventas Registradas</h1>
+      <p className="text-sm text-gray-600 mb-4">Edita la cabecera y los renglones. Pulsa una sola vez «Guardar venta» en el detalle correspondiente.</p>
 
       <div className="grid grid-cols-1 md:grid-cols-8 gap-4 mb-4">
         <select
@@ -900,14 +842,13 @@ export default function VerVentas() {
             <th className="p-2">NIT</th>
             <th className="p-2">Total</th>
             <th className="p-2">Observaciones</th>
-            <th className="p-2">Acciones</th>
           </tr>
         </thead>
 
         <tbody>
           {!loading && ventas.length === 0 ? (
             <tr>
-              <td colSpan={9} className="p-4 text-center text-gray-500">
+              <td colSpan={8} className="p-4 text-center text-gray-500">
                 No hay ventas para mostrar. Usa filtros o marca “Mostrar ventas sin detalle”.
               </td>
             </tr>
@@ -1019,19 +960,7 @@ export default function VerVentas() {
                 />
               </td>
 
-              <td className="p-2 space-x-2">
-                {ventasConPendientes[v.id] ? (
-                  <span className="text-[11px] text-amber-700">Detalles sin guardar</span>
-                ) : null}
 
-                <button
-                  onClick={() => guardarCabecera(v)}
-                  disabled={guardandoCabeceraId !== null}
-                  className="bg-green-600 disabled:bg-green-400 text-white px-2 py-1 rounded text-xs"
-                >
-                  {guardandoCabeceraId === v.id ? 'Guardando...' : 'Guardar'}
-                </button>
-              </td>
             </tr>
           ))}
         </tbody>
@@ -1050,9 +979,22 @@ export default function VerVentas() {
               <button
                 type="button"
                 onClick={() => agregarDetalle(v.id)}
-                className="bg-blue-600 text-white px-3 py-1 rounded text-xs"
+                disabled={guardandoCabeceraId !== null || guardandoDetalleId !== null}
+                className="bg-blue-600 disabled:bg-gray-400 text-white px-3 py-1 rounded text-xs"
               >
                 + Agregar detalle
+              </button>
+              {cabeceraCambiada(v) || ventasConPendientes[v.id] ? (
+                <span className="text-xs font-semibold text-amber-800">Cambios sin guardar</span>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => guardarVentaCompleta(v)}
+                disabled={guardandoCabeceraId !== null || guardandoDetalleId !== null ||
+                  (!cabeceraCambiada(v) && !ventasConPendientes[v.id])}
+                className="bg-green-700 disabled:bg-gray-400 text-white px-3 py-1 rounded text-xs font-semibold"
+              >
+                {guardandoCabeceraId === v.id ? 'Guardando venta...' : `Guardar venta #${v.id}`}
               </button>
             </div>
           </div>
@@ -1086,10 +1028,6 @@ export default function VerVentas() {
                   ) : null
 
                 const importeUI = calcImporte(d.cantidad, d.precio_unitario)
-                const guardandoEste = guardandoDetalleId === d.id
-                const detallePendiente = esDetalleNuevo(d) || !detalleEqual(
-                  d, (detallesOriginal[v.id] || []).find((x) => x.id === d.id) || detalleVacio(v.id)
-                )
 
                 return (
                   <tr key={d.id} className="border-t">
@@ -1222,7 +1160,7 @@ export default function VerVentas() {
                         x.id === d.id && metodoEsPendiente(x.forma_pago_id, formasPago)
                       ) && !metodoEsPendiente(d.forma_pago_id, formasPago) ? (
                         <div className="text-xs text-blue-800 mt-1 max-w-44">
-                          Al guardar se pedirá fecha y se registrará el abono en el historial.
+                          Con «Guardar venta» se pedirá fecha y se registrará el abono en el historial.
                         </div>
                       ) : null}
                     </td>
@@ -1239,14 +1177,6 @@ export default function VerVentas() {
 
                     <td className="p-2">
                       <div className="flex flex-col gap-1">
-                        <button
-                          onClick={() => guardarDetalle(v.id, d)}
-                          disabled={guardandoDetalleId !== null || guardandoCabeceraId !== null || (!detallePendiente && !esDetalleNuevo(d))}
-                          className="bg-green-600 disabled:bg-gray-400 text-white px-2 py-1 rounded text-xs"
-                        >
-                          {guardandoEste ? 'Guardando...' : esDetalleNuevo(d) ? 'Agregar' : detallePendiente ? 'Guardar cambio' : 'Guardado'}
-                        </button>
-
                         <button
                           onClick={() => eliminarDetalle(v.id, d.id)}
                           className="bg-red-600 text-white px-2 py-1 rounded text-xs"
