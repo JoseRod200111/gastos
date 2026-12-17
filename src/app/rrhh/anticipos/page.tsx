@@ -44,6 +44,10 @@ type Anticipo = {
   estado_control: string
 }
 
+// Guardamos los movimientos puros; los nombres y periodos se derivan del catalogo.
+// Asi nunca queda congelado "Empleado no encontrado" por una carga asincrona.
+type AnticipoRegistro = Omit<Anticipo, 'empleado_codigo' | 'empleado_nombre' | 'periodo_texto'>
+
 type FormState = {
   id: number | null
   empleado_id: string
@@ -136,7 +140,7 @@ function addPdfFooter(doc: jsPDF) {
 export default function RrhhAnticiposPage() {
   const [empleados, setEmpleados] = useState<Empleado[]>([])
   const [periodos, setPeriodos] = useState<Periodo[]>([])
-  const [anticipos, setAnticipos] = useState<Anticipo[]>([])
+  const [registros, setRegistros] = useState<AnticipoRegistro[]>([])
   const [form, setForm] = useState<FormState>(emptyForm())
   const [busqueda, setBusqueda] = useState('')
   const [estadoFiltro, setEstadoFiltro] = useState('TODOS')
@@ -158,6 +162,20 @@ export default function RrhhAnticiposPage() {
     periodos.forEach((p) => map.set(p.id, p))
     return map
   }, [periodos])
+
+  // Cada vez que llega el catalogo (o se recargan movimientos), se resuelven
+  // los nombres y periodos sin necesidad de volver a consultar ni competir
+  // entre varias respuestas de red.
+  const anticipos = useMemo<Anticipo[]>(() => registros.map((row) => {
+    const emp = empleadoMap.get(Number(row.empleado_id))
+    const periodo = row.periodo_id == null ? undefined : periodoMap.get(Number(row.periodo_id))
+    return {
+      ...row,
+      empleado_codigo: emp?.codigo || `#${row.empleado_id}`,
+      empleado_nombre: emp?.nombre_completo || (empleados.length === 0 ? 'Cargando nombre...' : 'Revisar catálogo'),
+      periodo_texto: periodo ? periodoLabel(periodo) : 'Sin período fijo',
+    }
+  }), [registros, empleadoMap, periodoMap, empleados.length])
 
   const anticiposFiltrados = useMemo(() => {
     const q = busqueda.trim().toLowerCase()
@@ -219,32 +237,8 @@ export default function RrhhAnticiposPage() {
 
       if (error) throw new Error(`Error cargando anticipos: ${error.message}`)
 
-      const rows = ((data || []) as {
-        id: number
-        empleado_id: number
-        fecha: string
-        monto: number
-        periodo_id: number | null
-        estado: Anticipo['estado']
-        observaciones: string | null
-        created_at: string
-        erogacion_id: number | null
-        abonado: number
-        abonado_registrado: number
-        saldo: number
-        estado_control: string
-      }[]).map((row) => {
-        const emp = empleadoMap.get(Number(row.empleado_id))
-        const periodo = row.periodo_id ? periodoMap.get(Number(row.periodo_id)) : undefined
-        return {
-          ...row,
-          empleado_codigo: emp?.codigo || String(row.empleado_id),
-          empleado_nombre: emp?.nombre_completo || 'Empleado no encontrado',
-          periodo_texto: periodo ? periodoLabel(periodo) : 'Sin período fijo',
-        }
-      })
-
-      setAnticipos(rows)
+      // No construir nombres aqui: este resultado puede llegar antes de empleados.
+      setRegistros((data || []) as AnticipoRegistro[])
     } catch (err) {
       console.error(err)
       setMensaje(err instanceof Error ? err.message : 'Error cargando anticipos.')
@@ -254,24 +248,14 @@ export default function RrhhAnticiposPage() {
   }
 
   useEffect(() => {
-    cargarCatalogos()
-      .then(() => cargarAnticipos())
-      .catch((err) => {
-        console.error(err)
-        setMensaje(err instanceof Error ? err.message : 'Error cargando página.')
-      })
+    // Una carga de catalogos y una carga de anticipos. Las filas se enriquecen
+    // con useMemo y React las actualiza cuando cualquiera de las dos termina.
+    Promise.all([cargarCatalogos(), cargarAnticipos()]).catch((err) => {
+      console.error(err)
+      setMensaje(err instanceof Error ? err.message : 'Error cargando página.')
+    })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-
-  useEffect(() => {
-    if (empleados.length > 0) {
-      cargarAnticipos().catch((err) => {
-        console.error(err)
-        setMensaje(err instanceof Error ? err.message : 'Error recargando anticipos.')
-      })
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [empleados, periodos])
 
   const limpiar = () => {
     setForm(emptyForm())
@@ -442,7 +426,7 @@ export default function RrhhAnticiposPage() {
           ['Registros', String(anticiposFiltrados.length)],
           ['Pendiente por cobrar', money(resumen.pendiente)],
           ['Abonos verificables', money(resumen.abonadoVerificado)],
-          ['Historicos aplicados sin trazabilidad', money(resumen.historicoSinTraza)],
+          ['Historicos por conciliar', money(resumen.historicoSinTraza)],
           ['Anulado', money(resumen.anulado)],
           ['Total del filtro', money(resumen.total)],
         ],
@@ -468,7 +452,7 @@ export default function RrhhAnticiposPage() {
 
       autoTable(doc, {
         startY: finalYResumen + 8,
-        head: [['Empleado', 'Registros', 'Pendiente', 'Abonos verif.', 'Hist. sin traza', 'Anulado', 'Total']],
+        head: [['Empleado', 'Registros', 'Pendiente', 'Abonos verif.', 'Historico', 'Anulado', 'Total']],
         body: Array.from(resumenEmpleado.values()).map((r) => [
           r.empleado,
           String(r.registros),
@@ -494,7 +478,7 @@ export default function RrhhAnticiposPage() {
           money(a.abonado_registrado),
           a.estado_control === 'APLICADO_SIN_TRAZA' ? 'Conciliar' : money(a.saldo),
           a.periodo_texto,
-          a.estado_control === 'APLICADO_SIN_TRAZA' ? 'Aplicado sin traza' : a.estado_control,
+          a.estado_control === 'APLICADO_SIN_TRAZA' ? 'Por conciliar' : a.estado_control,
           a.observaciones || '',
         ]),
         styles: { fontSize: 6 },
@@ -505,13 +489,6 @@ export default function RrhhAnticiposPage() {
         },
       })
 
-      const page = doc.getNumberOfPages()
-      doc.setPage(page)
-      const aviso = 'Nota: historicos APLICADO sin movimientos no son abonos verificados ni nueva deuda.'
-      const pageH = doc.internal.pageSize.getHeight()
-      if (((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 0) > pageH - 28) doc.addPage()
-      doc.setFontSize(8)
-      doc.text(aviso, 14, doc.internal.pageSize.getHeight() - 22)
       addPdfFooter(doc)
       const filtroEstado = cleanFilePart(estadoFiltro === 'TODOS' ? 'todos' : estadoFiltro)
       const rango = `${desde || 'inicio'}_${hasta || 'hoy'}`
@@ -532,7 +509,7 @@ export default function RrhhAnticiposPage() {
           <img src={RRHH_LOGO_URL} alt="Logo Tech Nine" className="h-14" />
           <div>
             <h1 className="text-2xl font-bold">Recursos Humanos — Anticipos</h1>
-            <p className="text-sm text-slate-600">Registra anticipos que se descontarán en planilla.</p>
+            <p className="text-sm text-slate-600">Registro y consulta de anticipos.</p>
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -651,7 +628,7 @@ export default function RrhhAnticiposPage() {
               <option value="PENDIENTE">Pendientes</option>
               <option value="PAGADO">Pagados con abonos</option>
               <option value="PARCIAL">Parcialmente pagados</option>
-              <option value="APLICADO_SIN_TRAZA">Aplicados sin historial</option>
+              <option value="APLICADO_SIN_TRAZA">Históricos por conciliar</option>
               <option value="ANULADO">Anulados</option>
             </select>
             <input type="date" value={desde} onChange={(e) => setDesde(e.target.value)} className="border p-2" />
@@ -662,10 +639,9 @@ export default function RrhhAnticiposPage() {
             <div className="border rounded p-3"><div className="text-xs">Mostrando</div><div className="font-bold">{anticiposFiltrados.length}</div></div>
             <div className="border rounded p-3"><div className="text-xs">Pendiente por cobrar</div><div className="font-bold text-red-600">{money(resumen.pendiente)}</div></div>
             <div className="border rounded p-3"><div className="text-xs">Abonos verificados</div><div className="font-bold text-emerald-700">{money(resumen.abonadoVerificado)}</div></div>
-            <div className="border rounded p-3"><div className="text-xs">Históricos sin traza</div><div className="font-bold">{money(resumen.historicoSinTraza)}</div></div>
+            <div className="border rounded p-3" title="Anticipos antiguos por conciliar; no son nuevos cargos ni abonos verificados"><div className="text-xs">Históricos por conciliar</div><div className="font-bold">{money(resumen.historicoSinTraza)}</div></div>
             <div className="border rounded p-3"><div className="text-xs">Monto original (filtro)</div><div className="font-bold">{money(resumen.total)}</div></div>
           </div>
-          <p className="text-xs text-slate-600 mb-4">Los anticipos históricos marcados APLICADO sin una aplicación vinculada no se incluyen en Abonos verificados y tampoco se convierten automáticamente en deudas pendientes. Requieren conciliación documental.</p>
 
           <div className="flex justify-end mb-4">
             <button
@@ -707,13 +683,13 @@ export default function RrhhAnticiposPage() {
                     <td className="border p-2 text-right">{money(a.abonado_registrado)}</td>
                     <td className="border p-2 text-right font-semibold">
                       {a.estado_control === 'APLICADO_SIN_TRAZA' ? (
-                        <span className="text-xs" title="No volver a cobrar sin conciliar el historial">En conciliación</span>
+                        <span className="text-xs" title="Saldo histórico por conciliar">Por revisar</span>
                       ) : money(a.saldo)}
                     </td>
                     <td className="border p-2">{a.periodo_texto}</td>
                     <td className="border p-2">
                       {a.estado_control === 'APLICADO_SIN_TRAZA' ? (
-                        <span title="Histórico marcado aplicado sin movimiento individual verificable">Aplicado histórico sin traza</span>
+                        <span title="Histórico pendiente de conciliación documental">Por conciliar</span>
                       ) : a.estado_control}
                     </td>
                     <td className="border p-2">
