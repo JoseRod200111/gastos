@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
@@ -54,7 +54,6 @@ type FormState = {
   fecha: string
   monto: string
   periodo_id: string
-  estado: 'PENDIENTE' | 'APLICADO' | 'ANULADO'
   observaciones: string
 }
 
@@ -64,7 +63,6 @@ const emptyForm = (): FormState => ({
   fecha: todayISO(),
   monto: '',
   periodo_id: '',
-  estado: 'PENDIENTE',
   observaciones: '',
 })
 
@@ -73,7 +71,9 @@ const toNum = (value: string | number | null | undefined) => {
   return Number.isFinite(n) ? n : 0
 }
 
-const money = (value: string | number | null | undefined) => `Q${toNum(value).toFixed(2)}`
+const money = (value: string | number | null | undefined) => `Q${toNum(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+const sinRespaldo = (a: Anticipo) => a.estado_control === 'APLICADO_SIN_TRAZA'
+const estadoLabel = (a: Anticipo) => sinRespaldo(a) ? 'Aplicado sin respaldo individual' : (({ PENDIENTE: 'Pendiente', PAGADO: 'Pagado', PARCIAL: 'Pago parcial', ANULADO: 'Anulado' } as Record<string, string>)[a.estado_control] || a.estado_control)
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100
 
 function todayISO() {
@@ -149,6 +149,7 @@ export default function RrhhAnticiposPage() {
   const [mensaje, setMensaje] = useState('')
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const operacionEnCurso = useRef(false)
   const [generandoPdf, setGenerandoPdf] = useState(false)
 
   const empleadoMap = useMemo(() => {
@@ -182,7 +183,9 @@ export default function RrhhAnticiposPage() {
     return anticipos.filter((a) => {
       const texto = `${a.empleado_codigo} ${a.empleado_nombre} ${a.id} ${a.erogacion_id || ''} ${a.estado_control} ${a.observaciones || ''}`.toLowerCase()
       if (q && !texto.includes(q)) return false
-      if (estadoFiltro !== 'TODOS' && a.estado_control !== estadoFiltro) return false
+      if (estadoFiltro === 'APLICADOS') {
+        if (a.estado_control !== 'PAGADO' && !sinRespaldo(a)) return false
+      } else if (estadoFiltro !== 'TODOS' && a.estado_control !== estadoFiltro) return false
       if (desde && a.fecha < desde) return false
       if (hasta && a.fecha > hasta) return false
       return true
@@ -239,9 +242,11 @@ export default function RrhhAnticiposPage() {
 
       // No construir nombres aqui: este resultado puede llegar antes de empleados.
       setRegistros((data || []) as AnticipoRegistro[])
+      return true
     } catch (err) {
       console.error(err)
       setMensaje(err instanceof Error ? err.message : 'Error cargando anticipos.')
+      return false
     } finally {
       setLoading(false)
     }
@@ -273,117 +278,67 @@ export default function RrhhAnticiposPage() {
       fecha: anticipo.fecha,
       monto: String(anticipo.monto),
       periodo_id: anticipo.periodo_id ? String(anticipo.periodo_id) : '',
-      estado: anticipo.estado,
       observaciones: anticipo.observaciones || '',
     })
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
   const guardar = async () => {
+    if (operacionEnCurso.current) return
     setMensaje('')
-
-    if (!form.empleado_id) {
-      alert('Selecciona un empleado.')
+    if (!form.empleado_id || !form.fecha) {
+      setMensaje('Selecciona un empleado y la fecha de entrega.')
       return
     }
-
-    if (!form.fecha) {
-      alert('Selecciona la fecha del anticipo.')
+    const monto = Number(form.monto)
+    if (!Number.isFinite(monto) || monto <= 0 || Math.abs(monto - round2(monto)) > 0.000001) {
+      setMensaje('Ingresa un monto mayor que cero, con un máximo de dos decimales.')
       return
     }
-
-    if (form.estado === 'APLICADO') {
-      alert('No se puede marcar un anticipo como aplicado manualmente. Se aplica al guardar la planilla PAGADA.')
-      return
-    }
-    const monto = toNum(form.monto)
-    if (monto <= 0) {
-      alert('El monto debe ser mayor que 0.')
-      return
-    }
-
+    operacionEnCurso.current = true
     setSaving(true)
-
     try {
-      const { data: userData } = await supabase.auth.getUser()
-      const userId = userData?.user?.id || null
-      const userEmail = userData?.user?.email || null
-
-      const payload = {
-        empleado_id: Number(form.empleado_id),
-        fecha: form.fecha,
-        monto,
-        periodo_id: form.periodo_id ? Number(form.periodo_id) : null,
-        estado: form.estado,
-        observaciones: form.observaciones.trim() || null,
-        user_id: userId,
-      }
-
-      let anticipoId = form.id
-
-      if (form.id) {
-        const { error } = await supabase.from('rrhh_anticipos').update(payload).eq('id', form.id)
-        if (error) throw new Error(`Error actualizando anticipo: ${error.message}`)
-      } else {
-        const { data, error } = await supabase.from('rrhh_anticipos').insert(payload).select('id').single()
-        if (error) throw new Error(`Error creando anticipo: ${error.message}`)
-        anticipoId = Number(data?.id || 0)
-      }
-
-      await supabase.from('rrhh_auditoria').insert({
-        tabla: 'rrhh_anticipos',
-        accion: form.id ? 'ACTUALIZAR' : 'CREAR',
-        registro_id: anticipoId ? String(anticipoId) : null,
-        empleado_id: Number(form.empleado_id),
-        usuario_id: userId,
-        usuario_email: userEmail,
-        detalle: payload,
-        observaciones: form.observaciones.trim() || null,
+      const { error } = await supabase.rpc('rrhh_guardar_anticipo_operativo', {
+        p_id: form.id,
+        p_empleado_id: Number(form.empleado_id),
+        p_fecha: form.fecha,
+        p_monto: round2(monto),
+        p_periodo_id: form.periodo_id ? Number(form.periodo_id) : null,
+        p_observaciones: form.observaciones.trim() || null,
       })
-
+      if (error) throw new Error(error.message)
       limpiar()
-      await cargarAnticipos()
-      setMensaje('Anticipo guardado correctamente.')
+      const recargado = await cargarAnticipos()
+      setMensaje(recargado ? 'Anticipo guardado correctamente.' : 'Anticipo guardado. No se pudo actualizar la lista; recarga la página.')
     } catch (err) {
-      console.error(err)
       setMensaje(err instanceof Error ? err.message : 'Error guardando anticipo.')
     } finally {
+      operacionEnCurso.current = false
       setSaving(false)
     }
   }
 
-  const cambiarEstado = async (anticipo: Anticipo, estado: Anticipo['estado']) => {
-    if (estado === 'APLICADO' || anticipo.abonado_registrado > 0 || anticipo.erogacion_id) {
-      alert('No se permite aplicar/anular manualmente anticipos vinculados o abonados. Usá el registro de planilla o conciliación.')
-      return
-    }
-    if (!confirm(`¿Cambiar el anticipo a estado ${estado}?`)) return
-
+  const anular = async (anticipo: Anticipo) => {
+    if (operacionEnCurso.current) return
+    if (anticipo.estado !== 'PENDIENTE' || anticipo.erogacion_id || toNum(anticipo.abonado_registrado) > 0) return
+    const motivo = window.prompt(`¿Por qué deseas anular el anticipo #${anticipo.id}? Se conservará en el historial.`)
+    if (!motivo?.trim()) return
+    operacionEnCurso.current = true
+    setSaving(true)
+    setMensaje('')
     try {
-      const { data: userData } = await supabase.auth.getUser()
-      const userId = userData?.user?.id || null
-      const userEmail = userData?.user?.email || null
-
-      const { error } = await supabase.from('rrhh_anticipos').update({ estado }).eq('id', anticipo.id)
+      const { error } = await supabase.rpc('rrhh_anular_anticipo_operativo', { p_id: anticipo.id, p_motivo: motivo.trim() })
       if (error) throw new Error(error.message)
-
-      await supabase.from('rrhh_auditoria').insert({
-        tabla: 'rrhh_anticipos',
-        accion: `CAMBIAR_ESTADO_${estado}`,
-        registro_id: String(anticipo.id),
-        empleado_id: anticipo.empleado_id,
-        usuario_id: userId,
-        usuario_email: userEmail,
-        detalle: { estado_anterior: anticipo.estado, estado_nuevo: estado },
-      })
-
-      await cargarAnticipos()
+      if (form.id === anticipo.id) limpiar()
+      const recargado = await cargarAnticipos()
+      setMensaje(recargado ? 'Anticipo anulado correctamente.' : 'Anticipo anulado. No se pudo actualizar la lista; recarga la página.')
     } catch (err) {
-      console.error(err)
-      setMensaje(err instanceof Error ? err.message : 'Error cambiando estado.')
+      setMensaje(err instanceof Error ? err.message : 'Error anulando anticipo.')
+    } finally {
+      operacionEnCurso.current = false
+      setSaving(false)
     }
   }
-
 
   const generarPDF = async () => {
     setGenerandoPdf(true)
@@ -415,7 +370,7 @@ export default function RrhhAnticiposPage() {
       doc.text('Filtros aplicados', 14, 40)
       doc.setFont('helvetica', 'normal')
       doc.text(`Búsqueda: ${busqueda.trim() || 'Todas'}`, 14, 46)
-      doc.text(`Estado: ${estadoFiltro === 'TODOS' ? 'Todos' : estadoFiltro}`, 14, 52)
+      doc.text(`Estado: ${estadoFiltro === 'TODOS' ? 'Todos' : estadoFiltro === 'APLICADOS' ? 'Aplicados' : estadoFiltro}`, 14, 52)
       doc.text(`Desde: ${desde ? formatDate(desde) : 'Sin fecha inicial'}`, pageWidth / 2, 46)
       doc.text(`Hasta: ${hasta ? formatDate(hasta) : 'Sin fecha final'}`, pageWidth / 2, 52)
 
@@ -425,10 +380,10 @@ export default function RrhhAnticiposPage() {
         body: [
           ['Registros', String(anticiposFiltrados.length)],
           ['Pendiente por cobrar', money(resumen.pendiente)],
-          ['Abonos verificables', money(resumen.abonadoVerificado)],
-          ['Historicos por conciliar', money(resumen.historicoSinTraza)],
-          ['Anulado', money(resumen.anulado)],
-          ['Total del filtro', money(resumen.total)],
+          ['Abonos registrados', money(resumen.abonadoVerificado)],
+          ['Monto registrado', money(resumen.total)],
+          ...(resumen.historicoSinTraza > 0 ? [['Importe aplicado sin respaldo individual', money(resumen.historicoSinTraza)]] : []),
+          ...(resumen.anulado > 0 ? [['Importe anulado (incluido en monto registrado)', money(resumen.anulado)]] : []),
         ],
         styles: { fontSize: 8 },
         headStyles: { fillColor: [30, 41, 59] },
@@ -452,7 +407,7 @@ export default function RrhhAnticiposPage() {
 
       autoTable(doc, {
         startY: finalYResumen + 8,
-        head: [['Empleado', 'Registros', 'Pendiente', 'Abonos verif.', 'Historico', 'Anulado', 'Total']],
+        head: [['Empleado', 'Registros', 'Pendiente', 'Abonos reg.', 'Sin respaldo', 'Anulado', 'Total']],
         body: Array.from(resumenEmpleado.values()).map((r) => [
           r.empleado,
           String(r.registros),
@@ -470,15 +425,15 @@ export default function RrhhAnticiposPage() {
 
       autoTable(doc, {
         startY: finalYEmpleados + 8,
-        head: [['Fecha', 'Empleado', 'Monto', 'Abono verif.', 'Saldo', 'Período', 'Estado', 'Observaciones']],
+        head: [['Fecha', 'Empleado', 'Monto', 'Abono reg.', 'Saldo', 'Período', 'Estado', 'Observaciones']],
         body: anticiposFiltrados.map((a) => [
           formatDate(a.fecha),
           `${a.empleado_codigo} — ${a.empleado_nombre}`,
           money(a.monto),
-          money(a.abonado_registrado),
-          a.estado_control === 'APLICADO_SIN_TRAZA' ? 'Conciliar' : money(a.saldo),
+          sinRespaldo(a) ? 'Sin respaldo' : money(a.abonado_registrado),
+          sinRespaldo(a) ? 'Sin respaldo' : money(a.saldo),
           a.periodo_texto,
-          a.estado_control === 'APLICADO_SIN_TRAZA' ? 'Por conciliar' : a.estado_control,
+          estadoLabel(a),
           a.observaciones || '',
         ]),
         styles: { fontSize: 6 },
@@ -527,7 +482,7 @@ export default function RrhhAnticiposPage() {
         <section className="border rounded p-4 bg-white">
           <div className="flex justify-between items-center mb-4">
             <h2 className="font-semibold">{form.id ? `Editar anticipo #${form.id}` : 'Nuevo anticipo'}</h2>
-            <button type="button" onClick={limpiar} className="bg-slate-200 px-3 py-2 rounded text-sm">
+            <button type="button" disabled={saving} onClick={limpiar} className="bg-slate-200 px-3 py-2 rounded text-sm">
               Nuevo
             </button>
           </div>
@@ -540,7 +495,7 @@ export default function RrhhAnticiposPage() {
           >
             <option value="">Selecciona empleado</option>
             {empleados
-              .filter((e) => e.estado === 'ACTIVO')
+              .filter((e) => e.estado === 'ACTIVO' || (form.id !== null && String(e.id) === form.empleado_id))
               .map((e) => (
                 <option key={e.id} value={e.id}>
                   {e.codigo} — {e.nombre_completo}
@@ -576,23 +531,12 @@ export default function RrhhAnticiposPage() {
             onChange={(e) => setForm({ ...form, periodo_id: e.target.value })}
             className="w-full border p-2 mb-3"
           >
-            <option value="">Sin período fijo</option>
-            {periodos.map((p) => (
+            <option value="">Automático (sin período fijo)</option>
+            {periodos.filter((p) => String(p.id) === form.periodo_id || (p.estado === 'ABIERTO' && p.fecha_fin >= form.fecha)).map((p) => (
               <option key={p.id} value={p.id}>
                 {periodoLabel(p)}
               </option>
             ))}
-          </select>
-
-          <label className="block text-sm font-semibold mb-1">Estado</label>
-          <select
-            value={form.estado}
-            onChange={(e) => setForm({ ...form, estado: e.target.value as FormState['estado'] })}
-            className="w-full border p-2 mb-3"
-          >
-            <option value="PENDIENTE">Pendiente</option>
-            <option value="APLICADO" disabled>Aplicado (solo por planilla)</option>
-            <option value="ANULADO">Anulado</option>
           </select>
 
           <label className="block text-sm font-semibold mb-1">Observaciones</label>
@@ -626,28 +570,26 @@ export default function RrhhAnticiposPage() {
             <select value={estadoFiltro} onChange={(e) => setEstadoFiltro(e.target.value)} className="border p-2">
               <option value="TODOS">Todos</option>
               <option value="PENDIENTE">Pendientes</option>
-              <option value="PAGADO">Pagados con abonos</option>
+              <option value="APLICADOS">Aplicados</option>
               <option value="PARCIAL">Parcialmente pagados</option>
-              <option value="APLICADO_SIN_TRAZA">Históricos por conciliar</option>
               <option value="ANULADO">Anulados</option>
             </select>
             <input type="date" value={desde} onChange={(e) => setDesde(e.target.value)} className="border p-2" />
             <input type="date" value={hasta} onChange={(e) => setHasta(e.target.value)} className="border p-2" />
           </div>
 
-          <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 mb-3">
-            <div className="border rounded p-3"><div className="text-xs">Mostrando</div><div className="font-bold">{anticiposFiltrados.length}</div></div>
+          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-3">
+            <div className="border rounded p-3"><div className="text-xs">Registros</div><div className="font-bold">{anticiposFiltrados.length}</div></div>
             <div className="border rounded p-3"><div className="text-xs">Pendiente por cobrar</div><div className="font-bold text-red-600">{money(resumen.pendiente)}</div></div>
-            <div className="border rounded p-3"><div className="text-xs">Abonos verificados</div><div className="font-bold text-emerald-700">{money(resumen.abonadoVerificado)}</div></div>
-            <div className="border rounded p-3" title="Anticipos antiguos por conciliar; no son nuevos cargos ni abonos verificados"><div className="text-xs">Históricos por conciliar</div><div className="font-bold">{money(resumen.historicoSinTraza)}</div></div>
-            <div className="border rounded p-3"><div className="text-xs">Monto original (filtro)</div><div className="font-bold">{money(resumen.total)}</div></div>
+            <div className="border rounded p-3"><div className="text-xs">Abonos registrados</div><div className="font-bold text-emerald-700">{money(resumen.abonadoVerificado)}</div></div>
+            <div className="border rounded p-3" title="Suma de los montos originales de los registros mostrados, incluidos los anulados si se muestran"><div className="text-xs">Monto registrado</div><div className="font-bold">{money(resumen.total)}</div></div>
           </div>
 
           <div className="flex justify-end mb-4">
             <button
               type="button"
               onClick={generarPDF}
-              disabled={generandoPdf || anticiposFiltrados.length === 0}
+              disabled={generandoPdf || loading || saving || anticiposFiltrados.length === 0}
               className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-400 text-white px-4 py-2 rounded"
             >
               {generandoPdf ? 'Generando PDF...' : 'Reporte PDF'}
@@ -662,7 +604,7 @@ export default function RrhhAnticiposPage() {
                   <th className="border p-2 text-left">Fecha</th>
                   <th className="border p-2 text-left">Empleado</th>
                   <th className="border p-2 text-right">Monto</th>
-                  <th className="border p-2 text-right">Abono verificado</th>
+                  <th className="border p-2 text-right">Abono registrado</th>
                   <th className="border p-2 text-right">Saldo</th>
                   <th className="border p-2 text-left">Período</th>
                   <th className="border p-2 text-left">Estado</th>
@@ -673,30 +615,30 @@ export default function RrhhAnticiposPage() {
                 {anticiposFiltrados.map((a) => (
                   <tr key={a.id}>
                     <td className="border p-2">#{a.id}<div className="text-xs text-gray-500">{a.erogacion_id ? `Erogación #${a.erogacion_id}` : 'Registro RRHH'}</div></td>
-                    <td className="border p-2">{a.fecha}</td>
+                    <td className="border p-2">{formatDate(a.fecha)}</td>
                     <td className="border p-2">
                       <div className="font-semibold">{a.empleado_codigo}</div>
                       <div>{a.empleado_nombre}</div>
                       {a.observaciones && <div className="text-xs text-slate-500">{a.observaciones}</div>}
                     </td>
                     <td className="border p-2 text-right font-semibold">{money(a.monto)}</td>
-                    <td className="border p-2 text-right">{money(a.abonado_registrado)}</td>
+                    <td className="border p-2 text-right">{sinRespaldo(a) ? '—' : money(a.abonado_registrado)}</td>
                     <td className="border p-2 text-right font-semibold">
                       {a.estado_control === 'APLICADO_SIN_TRAZA' ? (
-                        <span className="text-xs" title="Saldo histórico por conciliar">Por revisar</span>
+                        <span className="text-xs" title="No existe un movimiento individual que permita verificar el saldo">—</span>
                       ) : money(a.saldo)}
                     </td>
                     <td className="border p-2">{a.periodo_texto}</td>
                     <td className="border p-2">
                       {a.estado_control === 'APLICADO_SIN_TRAZA' ? (
-                        <span title="Histórico pendiente de conciliación documental">Por conciliar</span>
-                      ) : a.estado_control}
+                        <span title="El registro figura aplicado, pero no tiene un movimiento individual de respaldo">Aplicado sin respaldo</span>
+                      ) : estadoLabel(a)}
                     </td>
                     <td className="border p-2">
                       <div className="flex flex-wrap gap-1">
-                        {a.estado === 'PENDIENTE' && !a.erogacion_id && a.abonado_registrado === 0 && <button type="button" onClick={() => editar(a)} className="bg-slate-700 text-white px-2 py-1 rounded text-xs">Editar</button>}
+                        {a.estado === 'PENDIENTE' && !a.erogacion_id && toNum(a.abonado_registrado) === 0 && <button type="button" disabled={saving} onClick={() => editar(a)} className="bg-slate-700 text-white px-2 py-1 rounded text-xs">Editar</button>}
                         
-                        {a.estado === 'PENDIENTE' && a.abonado_registrado === 0 && !a.erogacion_id && <button type="button" onClick={() => cambiarEstado(a, 'ANULADO')} className="bg-orange-600 text-white px-2 py-1 rounded text-xs">Anular</button>}
+                        {a.estado === 'PENDIENTE' && toNum(a.abonado_registrado) === 0 && !a.erogacion_id && <button type="button" disabled={saving} onClick={() => anular(a)} className="bg-orange-600 text-white px-2 py-1 rounded text-xs">Anular</button>}
                         
                       </div>
                     </td>
