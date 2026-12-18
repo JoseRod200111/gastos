@@ -381,9 +381,9 @@ export default function RrhhAnticiposPage() {
           ['Registros', String(anticiposFiltrados.length)],
           ['Pendiente por cobrar', money(resumen.pendiente)],
           ['Abonos registrados', money(resumen.abonadoVerificado)],
-          ['Monto registrado', money(resumen.total)],
+          ['Total de anticipos', money(resumen.total)],
           ...(resumen.historicoSinTraza > 0 ? [['Importe aplicado sin respaldo individual', money(resumen.historicoSinTraza)]] : []),
-          ...(resumen.anulado > 0 ? [['Importe anulado (incluido en monto registrado)', money(resumen.anulado)]] : []),
+          ...(resumen.anulado > 0 ? [['Importe anulado (incluido en total de anticipos)', money(resumen.anulado)]] : []),
         ],
         styles: { fontSize: 8 },
         headStyles: { fillColor: [30, 41, 59] },
@@ -582,7 +582,7 @@ export default function RrhhAnticiposPage() {
             <div className="border rounded p-3"><div className="text-xs">Registros</div><div className="font-bold">{anticiposFiltrados.length}</div></div>
             <div className="border rounded p-3"><div className="text-xs">Pendiente por cobrar</div><div className="font-bold text-red-600">{money(resumen.pendiente)}</div></div>
             <div className="border rounded p-3"><div className="text-xs">Abonos registrados</div><div className="font-bold text-emerald-700">{money(resumen.abonadoVerificado)}</div></div>
-            <div className="border rounded p-3" title="Suma de los montos originales de los registros mostrados, incluidos los anulados si se muestran"><div className="text-xs">Monto registrado</div><div className="font-bold">{money(resumen.total)}</div></div>
+            <div className="border rounded p-3" title="Suma de los montos originales de los registros mostrados, incluidos los anulados si se muestran"><div className="text-xs">Total de anticipos</div><div className="font-bold">{money(resumen.total)}</div></div>
           </div>
 
           <div className="flex justify-end mb-4">
