@@ -325,6 +325,7 @@ export default function RrhhPlanillaPage() {
   const [savingFichaEmpleadoId, setSavingFichaEmpleadoId] = useState<number | null>(null)
   const [pagandoEmpleadoId, setPagandoEmpleadoId] = useState<number | null>(null)
   const [dirtyIds, setDirtyIds] = useState<number[]>([])
+  const [anticiposDisponibles, setAnticiposDisponibles] = useState<Map<number, number>>(new Map())
   const [periodoCargado, setPeriodoCargado] = useState('')
   const periodoSeleccionado = `${anio}-${mes}-${quincena}`
   const mismoPeriodo = periodoCargado === periodoSeleccionado
@@ -474,45 +475,18 @@ export default function RrhhPlanillaPage() {
     const ids = empleadosList.map((e) => e.id)
     if (ids.length === 0) return new Map<number, number>()
 
-    const { data, error } = await supabase
-      .from('rrhh_anticipos')
-      .select('id,empleado_id,monto')
-      .in('empleado_id', ids)
-      .eq('estado', 'PENDIENTE')
-      .lte('fecha', fechas.fechaFin)
-
-    if (error) throw new Error(`Error cargando anticipos: ${error.message}`)
-
-    const anticipos = (data || []) as { id: number; empleado_id: number; monto: number }[]
-    if (!anticipos.length) return new Map<number, number>()
-
-    const { data: aplicaciones, error: aplicacionesError } = await supabase
-      .from('rrhh_anticipo_aplicaciones')
-      .select('anticipo_id,monto')
-      .in('anticipo_id', anticipos.map((a) => a.id))
-
-    if (aplicacionesError) {
-      throw new Error(`Error consultando abonos de anticipos: ${aplicacionesError.message}`)
-    }
-
-    const abonado = new Map<number, number>()
-    ;((aplicaciones || []) as { anticipo_id: number; monto: number }[]).forEach((a) => {
-      abonado.set(
-        a.anticipo_id,
-        round2((abonado.get(a.anticipo_id) || 0) + toNum(a.monto))
-      )
+    const { data, error } = await supabase.rpc('rrhh_anticipos_elegibles', {
+      p_fecha_fin: fechas.fechaFin,
+      p_empleados: ids,
+      p_fecha_pago: null,
     })
-
+    if (error) throw new Error(`Error cargando anticipos: ${error.message}`)
     const resultado = new Map<number, number>()
-    anticipos.forEach((a) => {
-      const saldo = round2(toNum(a.monto) - (abonado.get(a.id) || 0))
-      if (saldo < 0) {
-        throw new Error(`Anticipo #${a.id} con pagos superiores al importe. Revisar antes de continuar.`)
-      }
-      resultado.set(
-        a.empleado_id,
-        round2((resultado.get(a.empleado_id) || 0) + saldo)
-      )
+    ;((data || []) as { anticipo_id: number; empleado_id: number; saldo: number }[]).forEach((a) => {
+      const saldo = round2(toNum(a.saldo))
+      if (saldo < 0) throw new Error(`Anticipo #${a.anticipo_id} con saldo inválido.`)
+      const empleadoId = Number(a.empleado_id)
+      resultado.set(empleadoId, round2((resultado.get(empleadoId) || 0) + saldo))
     })
 
     return resultado
@@ -644,6 +618,7 @@ export default function RrhhPlanillaPage() {
 
     const saldoMap = await cargarSaldosCliente(empleadosDelPeriodo)
     const anticiposMap = await cargarAnticipos(empleadosDelPeriodo)
+    setAnticiposDisponibles(anticiposMap)
     const cuotasAuto = await cargarCuotasAuto(empleadosDelPeriodo)
     const porEmpleado: Record<number, CuotaPrestamoParcial[]> = {}
     cuotasAuto.cuotas.forEach((c) => {
@@ -674,6 +649,7 @@ export default function RrhhPlanillaPage() {
     setFilas([])
     setDirtyIds([])
     setCuotasPrestamoPorEmpleado({})
+    setAnticiposDisponibles(new Map())
 
     try {
       const { empleadosList, parametrosActuales } = await cargarCatalogos()
@@ -719,6 +695,8 @@ export default function RrhhPlanillaPage() {
       )
 
       const saldoMap = await cargarSaldosCliente(empleadosDelPeriodo)
+      const anticiposMap = await cargarAnticipos(empleadosDelPeriodo)
+      setAnticiposDisponibles(anticiposMap)
       const cuotasAuto = await cargarCuotasAuto(empleadosDelPeriodo)
       const { data: propuestasData, error: propuestasError } = await supabase.rpc(
         'rrhh_listar_propuestas_periodo',
@@ -765,13 +743,19 @@ export default function RrhhPlanillaPage() {
           // antes de confirmar el salario. Los demás componentes del borrador se conservan.
           const autoPrestamos = prestamoPropuestoPorEmpleado.get(g.empleado_id) || 0
           const autoVentas = cuotasAuto.ventas.get(g.empleado_id) || 0
+          // Conserva los descuentos parciales elegidos; reduce solo un importe que ya no está disponible.
+          const disponible = anticiposMap.get(g.empleado_id) || 0
+          const anticipoPropuesto = g.estado === 'PENDIENTE'
+            ? Math.min(Math.max(0, toNum(g.anticipos)), disponible)
+            : toNum(g.anticipos)
           const requiereActualizacion = g.estado === 'PENDIENTE' && (
+            Math.abs(toNum(g.anticipos) - anticipoPropuesto) >= 0.01 ||
             Math.abs(toNum(g.prestamos) - autoPrestamos) >= 0.01 ||
             Math.abs(toNum(g.descuentos_ventas) - autoVentas) >= 0.01
           )
           if (requiereActualizacion) fichasParaActualizar.push(g.empleado_id)
           const totalDesc = requiereActualizacion
-            ? round2(toNum(g.total_descuentos) - toNum(g.prestamos) - toNum(g.descuentos_ventas) + autoPrestamos + autoVentas)
+            ? round2(toNum(g.total_descuentos) - toNum(g.anticipos) - toNum(g.prestamos) - toNum(g.descuentos_ventas) + anticipoPropuesto + autoPrestamos + autoVentas)
             : toNum(g.total_descuentos)
           return {
             id: g.id,
@@ -799,7 +783,7 @@ export default function RrhhPlanillaPage() {
             otros_bonos: String(toNum(g.otros_bonos)),
             igss: String(toNum(g.igss)),
             irtra: String(toNum(g.irtra)),
-            anticipos: String(toNum(g.anticipos)),
+            anticipos: String(anticipoPropuesto),
             prestamos: String(requiereActualizacion ? autoPrestamos : toNum(g.prestamos)),
             descuentos_ventas: String(requiereActualizacion ? autoVentas : toNum(g.descuentos_ventas)),
             descuentos_manual: String(toNum(g.descuentos_manual)),
@@ -819,7 +803,6 @@ export default function RrhhPlanillaPage() {
       let filasNuevas: PlanillaRow[] = []
 
       if (empleadosFaltantes.length > 0) {
-        const anticiposMap = await cargarAnticipos(empleadosFaltantes)
         const prestamosMap = cuotasAuto.prestamos
         const ventasCuotasMap = cuotasAuto.ventas
 
@@ -998,6 +981,10 @@ export default function RrhhPlanillaPage() {
         throw new Error(
           'Hay fichas con importe líquido negativo o inválido.'
         )
+      }
+
+      if (pendientes.some(r => !Number.isFinite(Number(r.anticipos)) || Number(r.anticipos) < 0 || round2(Number(r.anticipos)) !== Number(r.anticipos) || Number(r.anticipos) > (anticiposDisponibles.get(r.empleado_id) || 0))) {
+        throw new Error('Revisa los anticipos: el descuento no puede superar el saldo disponible ni ser negativo.')
       }
 
       const { error } = await supabase.rpc(
@@ -1891,6 +1878,9 @@ export default function RrhhPlanillaPage() {
                     type="number"
                     className="border rounded px-1 py-1 w-20"
                     value={row.anticipos}
+                    min={0}
+                    step="0.01"
+                    max={anticiposDisponibles.get(row.empleado_id) || 0}
                     disabled={
                       row.estado !== 'PENDIENTE' ||
                       saving ||
@@ -1904,9 +1894,12 @@ export default function RrhhPlanillaPage() {
                       )
                     }
                   />
-                  {toNum(row.anticipos) > 0 && (
+                  {row.estado === 'PENDIENTE' && (
                     <div className="text-[10px] text-slate-500 mt-1">
-                      Se aplicará al pagar
+                      Disponible: {money(anticiposDisponibles.get(row.empleado_id) || 0)}
+                      {toNum(row.anticipos) > (anticiposDisponibles.get(row.empleado_id) || 0) && (
+                        <div className="text-red-600">Supera el saldo</div>
+                      )}
                     </div>
                   )}
                 </td>
