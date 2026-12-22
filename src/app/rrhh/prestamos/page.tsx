@@ -46,6 +46,24 @@ type Cuota = {
   monto: number
   estado: 'PENDIENTE' | 'APLICADA' | 'ANULADA'
   periodo_texto: string
+  abonado: number
+  saldo: number
+  saldo_habilitado: number
+  clasificacion: string
+}
+
+type SaldoCuota = {
+  cuota_id: number
+  deuda_id: number
+  empleado_id: number
+  periodo_origen_id: number | null
+  estado_cuota: Cuota['estado']
+  estado_deuda: Prestamo['estado']
+  monto_original: number
+  abonado_con_traza: number
+  saldo_matematico: number
+  saldo_habilitado: number
+  clasificacion: string
 }
 
 type FormState = {
@@ -81,8 +99,43 @@ const toNum = (value: string | number | null | undefined) => {
   return Number.isFinite(n) ? n : 0
 }
 
-const money = (value: string | number | null | undefined) => `Q${toNum(value).toFixed(2)}`
+const money = (value: string | number | null | undefined) => `Q${toNum(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100
+
+function resumenCuotas(cuotas: Cuota[]) {
+  return cuotas.reduce((acc, c) => {
+    acc.totalCuotas = round2(acc.totalCuotas + toNum(c.monto))
+    acc.aplicado = round2(acc.aplicado + c.abonado)
+    acc.pendiente = round2(acc.pendiente + c.saldo_habilitado)
+    if (c.estado === 'ANULADA') acc.anulado = round2(acc.anulado + toNum(c.monto))
+    return acc
+  }, { aplicado: 0, pendiente: 0, anulado: 0, totalCuotas: 0 })
+}
+
+function estadoCuota(c: Cuota) {
+  if (c.clasificacion === 'HISTORICA_APLICADA_SIN_TRAZA_NO_COBRAR') return 'Aplicada sin respaldo'
+  if (c.clasificacion === 'HISTORICA_PENDIENTE_PROTEGIDA_NO_COBRAR') return 'Pendiente protegido'
+  if (c.clasificacion === 'ERROR_SOBREABONO' || c.clasificacion === 'REVISAR_ESTADO_FRENTE_A_ABONOS') return 'Revisar saldo'
+  if (c.estado === 'PENDIENTE' && c.abonado > 0 && c.saldo > 0) return 'Abono parcial'
+  return c.estado === 'APLICADA' ? 'Pagada' : c.estado === 'ANULADA' ? 'Anulada' : 'Pendiente'
+}
+
+function saldoPendienteNominal(c: Cuota) {
+  return c.estado === 'PENDIENTE' ? Math.max(0, c.saldo) : 0
+}
+
+async function cargarPaginas<T>(obtener: (desde: number, hasta: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>, nombre: string) {
+  const filas: T[] = []
+  const tam = 500
+  for (let desde = 0; desde < 100000; desde += tam) {
+    const { data, error } = await obtener(desde, desde + tam - 1)
+    if (error) throw new Error(`Error cargando ${nombre}: ${error.message}`)
+    const lote = data || []
+    filas.push(...lote)
+    if (lote.length < tam) return filas
+  }
+  throw new Error(`Se alcanzó el límite de seguridad al cargar ${nombre}. No se mostrarán totales parciales.`)
+}
 
 function todayISO() {
   const d = new Date()
@@ -156,7 +209,8 @@ export default function RrhhPrestamosPage() {
   const [estadoFiltro, setEstadoFiltro] = useState('ACTIVO')
   const [prestamoSeleccionado, setPrestamoSeleccionado] = useState<number | null>(null)
   const [mensaje, setMensaje] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [datosValidos, setDatosValidos] = useState(false)
   const [saving, setSaving] = useState(false)
   const [generandoPdf, setGenerandoPdf] = useState<string | null>(null)
 
@@ -165,12 +219,6 @@ export default function RrhhPrestamosPage() {
     empleados.forEach((e) => map.set(e.id, e))
     return map
   }, [empleados])
-
-  const periodoMap = useMemo(() => {
-    const map = new Map<number, Periodo>()
-    periodos.forEach((p) => map.set(p.id, p))
-    return map
-  }, [periodos])
 
   const cuotasPorPrestamo = useMemo(() => {
     const map = new Map<number, Cuota[]>()
@@ -186,7 +234,7 @@ export default function RrhhPrestamosPage() {
   const prestamosFiltrados = useMemo(() => {
     const q = busqueda.trim().toLowerCase()
     return prestamos.filter((p) => {
-      const texto = `${p.empleado_codigo} ${p.empleado_nombre} ${p.observaciones || ''}`.toLowerCase()
+      const texto = `#${p.id} ${p.id} ${p.empleado_codigo} ${p.empleado_nombre} ${p.observaciones || ''}`.toLowerCase()
       if (q && !texto.includes(q)) return false
       if (estadoFiltro !== 'TODOS' && p.estado !== estadoFiltro) return false
       return true
@@ -196,132 +244,85 @@ export default function RrhhPrestamosPage() {
   const resumen = useMemo(() => {
     return prestamosFiltrados.reduce(
       (acc, p) => {
-        acc.total += toNum(p.monto_total)
-        if (p.estado === 'ACTIVO') acc.activo += toNum(p.monto_total)
-        if (p.estado === 'PAGADO') acc.pagado += toNum(p.monto_total)
-        if (p.estado === 'ANULADO') acc.anulado += toNum(p.monto_total)
+        const r = resumenCuotas(cuotasPorPrestamo.get(p.id) || [])
+        acc.total = round2(acc.total + toNum(p.monto_total))
+        acc.pendiente = round2(acc.pendiente + r.pendiente)
+        acc.abonado = round2(acc.abonado + r.aplicado)
         return acc
       },
-      { total: 0, activo: 0, pagado: 0, anulado: 0 }
+      { total: 0, pendiente: 0, abonado: 0 }
     )
-  }, [prestamosFiltrados])
-
-  const cargarCatalogos = async () => {
-    const [empRes, perRes] = await Promise.all([
-      supabase
-        .from('rrhh_empleados')
-        .select('id,codigo,nombre_completo,estado')
-        .order('nombre_completo', { ascending: true }),
-      supabase
-        .from('rrhh_periodos_planilla')
-        .select('id,anio,mes,quincena,fecha_inicio,fecha_fin,estado')
-        .order('anio', { ascending: false })
-        .order('mes', { ascending: false })
-        .order('quincena', { ascending: false }),
-    ])
-
-    if (empRes.error) throw new Error(`Error cargando empleados: ${empRes.error.message}`)
-    if (perRes.error) throw new Error(`Error cargando períodos: ${perRes.error.message}`)
-
-    setEmpleados((empRes.data || []) as Empleado[])
-    setPeriodos((perRes.data || []) as Periodo[])
-  }
+  }, [prestamosFiltrados, cuotasPorPrestamo])
 
   const cargarPrestamos = async () => {
     setLoading(true)
+    setDatosValidos(false)
     setMensaje('')
-
     try {
-      const [prestRes, cuotaRes] = await Promise.all([
-        supabase
-          .from('rrhh_prestamos')
-          .select('id,empleado_id,fecha,monto_total,numero_cuotas,observaciones,estado,created_at')
-          .order('fecha', { ascending: false })
-          .order('id', { ascending: false }),
-        supabase
-          .from('rrhh_prestamo_cuotas')
-          .select('id,prestamo_id,numero_cuota,periodo_id,monto,estado')
-          .order('prestamo_id', { ascending: false })
-          .order('numero_cuota', { ascending: true }),
+      const [empRows, perRows, prestBase, cuotaBase, saldos] = await Promise.all([
+        cargarPaginas<Empleado>((desde, hasta) => supabase.from('rrhh_empleados')
+          .select('id,codigo,nombre_completo,estado').order('nombre_completo').order('id').range(desde, hasta), 'empleados'),
+        cargarPaginas<Periodo>((desde, hasta) => supabase.from('rrhh_periodos_planilla')
+          .select('id,anio,mes,quincena,fecha_inicio,fecha_fin,estado').order('fecha_inicio', { ascending: false }).order('id').range(desde, hasta), 'períodos'),
+        cargarPaginas<Omit<Prestamo, 'empleado_codigo' | 'empleado_nombre'>>((desde, hasta) => supabase.from('rrhh_prestamos')
+          .select('id,empleado_id,fecha,monto_total,numero_cuotas,observaciones,estado,created_at').order('fecha', { ascending: false }).order('id', { ascending: false }).range(desde, hasta), 'préstamos'),
+        cargarPaginas<Pick<Cuota, 'id' | 'prestamo_id' | 'numero_cuota' | 'periodo_id' | 'monto' | 'estado'>>((desde, hasta) => supabase.from('rrhh_prestamo_cuotas')
+          .select('id,prestamo_id,numero_cuota,periodo_id,monto,estado').order('id').range(desde, hasta), 'cuotas'),
+        cargarPaginas<SaldoCuota>((desde, hasta) => supabase.rpc('rrhh_cuotas_saldos_control')
+          .eq('tipo', 'PRESTAMO').order('cuota_id').range(desde, hasta), 'saldos de cuotas'),
       ])
-
-      if (prestRes.error) throw new Error(`Error cargando préstamos: ${prestRes.error.message}`)
-      if (cuotaRes.error) throw new Error(`Error cargando cuotas: ${cuotaRes.error.message}`)
-
-      const prestRows = ((prestRes.data || []) as {
-        id: number
-        empleado_id: number
-        fecha: string
-        monto_total: number
-        numero_cuotas: number
-        observaciones: string | null
-        estado: Prestamo['estado']
-        created_at: string
-      }[]).map((row) => {
-        const emp = empleadoMap.get(Number(row.empleado_id))
-        return {
-          ...row,
-          empleado_codigo: emp?.codigo || String(row.empleado_id),
-          empleado_nombre: emp?.nombre_completo || 'Empleado no encontrado',
-        }
+      const emps = new Map(empRows.map(e => [Number(e.id), e]))
+      const pers = new Map(perRows.map(p => [Number(p.id), p]))
+      const padres = new Map(prestBase.map(p => [Number(p.id), p]))
+      const control = new Map(saldos.map(c => [Number(c.cuota_id), c]))
+      if (control.size !== cuotaBase.length || saldos.length !== cuotaBase.length) {
+        throw new Error('La información de saldos no está completa. Actualiza antes de consultar o modificar préstamos.')
+      }
+      const prestRows: Prestamo[] = prestBase.map(row => {
+        const emp = emps.get(Number(row.empleado_id))
+        return { ...row, empleado_codigo: emp?.codigo || '—', empleado_nombre: emp?.nombre_completo || 'Empleado no encontrado' }
       })
-
-      const cuotaRows = ((cuotaRes.data || []) as {
-        id: number
-        prestamo_id: number
-        numero_cuota: number
-        periodo_id: number | null
-        monto: number
-        estado: Cuota['estado']
-      }[]).map((row) => {
-        const periodo = row.periodo_id ? periodoMap.get(Number(row.periodo_id)) : undefined
-        return {
-          ...row,
-          periodo_texto: periodo ? periodoLabel(periodo) : 'Sin período fijo',
+      const cuotaRows: Cuota[] = cuotaBase.map(row => {
+        const saldo = control.get(Number(row.id))
+        const padre = padres.get(Number(row.prestamo_id))
+        if (!saldo || !padre || Number(saldo.deuda_id) !== Number(row.prestamo_id) || Number(saldo.empleado_id) !== Number(padre.empleado_id) ||
+          saldo.estado_cuota !== row.estado || saldo.estado_deuda !== padre.estado || toNum(saldo.monto_original) !== toNum(row.monto) ||
+          (saldo.periodo_origen_id == null ? null : Number(saldo.periodo_origen_id)) !== (row.periodo_id == null ? null : Number(row.periodo_id)) || [saldo.abonado_con_traza, saldo.saldo_matematico, saldo.saldo_habilitado].some(v => v == null || !Number.isFinite(Number(v)))) {
+          throw new Error('Las cuotas cambiaron mientras se cargaban. Actualiza para obtener sus saldos correctos.')
         }
+        const periodo = row.periodo_id ? pers.get(Number(row.periodo_id)) : undefined
+        return { ...row, periodo_texto: periodo ? periodoLabel(periodo) : 'Sin período fijo',
+          abonado: toNum(saldo.abonado_con_traza), saldo: toNum(saldo.saldo_matematico),
+          saldo_habilitado: toNum(saldo.saldo_habilitado), clasificacion: saldo.clasificacion }
       })
-
       const edits: Record<number, EditCuotaState> = {}
-      cuotaRows.forEach((c) => {
-        edits[c.id] = {
-          id: c.id,
-          monto: String(c.monto),
-          periodo_id: c.periodo_id ? String(c.periodo_id) : '',
-        }
-      })
-
+      cuotaRows.forEach(c => { edits[c.id] = { id: c.id, monto: String(c.monto), periodo_id: c.periodo_id ? String(c.periodo_id) : '' } })
+      setEmpleados(empRows)
+      setPeriodos(perRows)
       setPrestamos(prestRows)
       setCuotas(cuotaRows)
       setEditCuotas(edits)
+      setDatosValidos(true)
+      return true
     } catch (err) {
       console.error(err)
+      setPrestamos([])
+      setCuotas([])
+      setEditCuotas({})
       setMensaje(err instanceof Error ? err.message : 'Error cargando préstamos.')
+      return false
     } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
-    cargarCatalogos()
-      .then(() => cargarPrestamos())
-      .catch((err) => {
-        console.error(err)
-        setMensaje(err instanceof Error ? err.message : 'Error cargando página.')
-      })
+    void cargarPrestamos()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  useEffect(() => {
-    if (empleados.length > 0) {
-      cargarPrestamos().catch((err) => {
-        console.error(err)
-        setMensaje(err instanceof Error ? err.message : 'Error recargando préstamos.')
-      })
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [empleados, periodos])
-
   const guardarPrestamo = async () => {
+    if (saving || loading || !datosValidos) return
     setMensaje('')
 
     if (!form.empleado_id) {
@@ -364,9 +365,7 @@ export default function RrhhPrestamosPage() {
       if (error) throw new Error(`No se guardo el prestamo: ${error.message}`)
 
       setForm(emptyForm())
-      await cargarCatalogos()
-      await cargarPrestamos()
-      setMensaje('Préstamo creado correctamente.')
+      if (await cargarPrestamos()) setMensaje('Préstamo creado correctamente.')
     } catch (err) {
       console.error(err)
       setMensaje(err instanceof Error ? err.message : 'Error guardando préstamo.')
@@ -376,7 +375,11 @@ export default function RrhhPrestamosPage() {
   }
 
   const anularPrestamo = async (prestamo: Prestamo) => {
-    if (prestamo.estado !== 'ACTIVO') return
+    if (saving || loading || !datosValidos || prestamo.estado !== 'ACTIVO') return
+    if ((cuotasPorPrestamo.get(prestamo.id) || []).some(c => c.estado !== 'PENDIENTE' || c.abonado > 0 || c.clasificacion !== 'PENDIENTE_SIN_ABONOS')) {
+      setMensaje('El préstamo tiene cobros o cuotas protegidas; no admite anulación simple.')
+      return
+    }
     if (!confirm(`¿Anular el prestamo #${prestamo.id}? Solo es posible si ninguna cuota fue cobrada. Se conservara el historial.`)) return
     setSaving(true)
     setMensaje('')
@@ -385,8 +388,7 @@ export default function RrhhPrestamosPage() {
         p_prestamo_id: prestamo.id,
       })
       if (error) throw new Error(error.message)
-      await cargarPrestamos()
-      setMensaje('Prestamo anulado. No se elimino ningun registro historico.')
+      if (await cargarPrestamos()) setMensaje('Préstamo anulado. No se eliminó ningún registro histórico.')
     } catch (err) {
       console.error(err)
       setMensaje(err instanceof Error ? err.message : 'Error anulando prestamo.')
@@ -396,6 +398,7 @@ export default function RrhhPrestamosPage() {
   }
 
   const guardarCuotasPrestamo = async (prestamoId: number) => {
+    if (saving || loading || !datosValidos) return
     const prestamo = prestamos.find((p) => p.id === prestamoId)
     if (!prestamo || prestamo.estado !== 'ACTIVO') return
     const pendientes = (cuotasPorPrestamo.get(prestamoId) || []).filter((c) => c.estado === 'PENDIENTE')
@@ -409,6 +412,10 @@ export default function RrhhPrestamosPage() {
     for (const cuota of pendientes) {
       const edit = editCuotas[cuota.id]
       const monto = Number(edit?.monto)
+      if (cuota.clasificacion !== 'PENDIENTE_SIN_ABONOS' && (monto !== toNum(cuota.monto) || (edit?.periodo_id || '') !== (cuota.periodo_id ? String(cuota.periodo_id) : ''))) {
+        setMensaje('Una cuota con abonos o protegida no puede modificarse desde esta pantalla.')
+        return
+      }
       if (!edit || !edit.monto.trim() || !Number.isFinite(monto) || monto <= 0 || Math.abs(Math.round(monto * 100) - monto * 100) > 1e-6) {
         setMensaje(`La cuota #${cuota.numero_cuota} debe tener un importe positivo con hasta dos decimales.`)
         return
@@ -430,8 +437,7 @@ export default function RrhhPrestamosPage() {
         p_cuotas: payload,
       })
       if (error) throw new Error(error.message)
-      await cargarPrestamos()
-      setMensaje('Programacion guardada sin cobrar cuotas. Si ya habia un borrador de planilla, vuelve a cargarlo y guardarlo.')
+      if (await cargarPrestamos()) setMensaje('Programación guardada sin cobrar cuotas. Si ya había un borrador de planilla, vuelve a cargarlo y guardarlo.')
     } catch (err) {
       console.error(err)
       setMensaje(err instanceof Error ? err.message : 'Error actualizando cuotas.')
@@ -447,20 +453,7 @@ export default function RrhhPrestamosPage() {
     }))
   }
 
-  const resumenDePrestamo = (prestamoId: number) => {
-    const cuotasPrestamo = cuotasPorPrestamo.get(prestamoId) || []
-    return cuotasPrestamo.reduce(
-      (acc, cuota) => {
-        const monto = toNum(cuota.monto)
-        if (cuota.estado === 'APLICADA') acc.aplicado = round2(acc.aplicado + monto)
-        if (cuota.estado === 'PENDIENTE') acc.pendiente = round2(acc.pendiente + monto)
-        if (cuota.estado === 'ANULADA') acc.anulado = round2(acc.anulado + monto)
-        acc.totalCuotas = round2(acc.totalCuotas + monto)
-        return acc
-      },
-      { aplicado: 0, pendiente: 0, anulado: 0, totalCuotas: 0 }
-    )
-  }
+  const resumenDePrestamo = (prestamoId: number) => resumenCuotas(cuotasPorPrestamo.get(prestamoId) || [])
 
   const crearDocumentoPrestamos = async (titulo: string) => {
     const doc = new jsPDF('p', 'mm', 'letter')
@@ -487,6 +480,7 @@ export default function RrhhPrestamosPage() {
   }
 
   const generarPDFGeneralDeuda = async () => {
+    if (loading || !datosValidos || saving) return
     setGenerandoPdf('general')
     setMensaje('')
 
@@ -542,8 +536,8 @@ export default function RrhhPrestamosPage() {
           ['Empleados con préstamo', String(empleadosResumen.size)],
           ['Préstamos mostrados', String(prestamosBase.length)],
           ['Total prestado', money(totalPrestado)],
-          ['Total abonado / aplicado', money(totalAbonado)],
-          ['Saldo pendiente', money(totalPendiente)],
+          ['Abonos registrados', money(totalAbonado)],
+          ['Pendiente por cobrar', money(totalPendiente)],
           ['Cuotas anuladas', money(totalAnulado)],
         ],
         styles: { fontSize: 8 },
@@ -554,7 +548,7 @@ export default function RrhhPrestamosPage() {
 
       autoTable(doc, {
         startY: finalYResumen + 8,
-        head: [['Empleado', 'Préstamos', 'Total prestado', 'Abonado', 'Pendiente', 'Anulado']],
+        head: [['Empleado', 'Préstamos', 'Total prestado', 'Abonos registrados', 'Por cobrar', 'Anulado']],
         body: Array.from(empleadosResumen.values()).map((e) => [
           `${e.codigo} — ${e.nombre}`,
           String(e.prestamos),
@@ -577,7 +571,7 @@ export default function RrhhPrestamosPage() {
 
       autoTable(doc, {
         startY: finalYEmpleado + 8,
-        head: [['Préstamo', 'Fecha', 'Empleado', 'Monto', 'Abonado', 'Pendiente', 'Estado', 'Observaciones']],
+        head: [['Préstamo', 'Fecha', 'Empleado', 'Monto', 'Abonos registrados', 'Por cobrar', 'Estado', 'Observaciones']],
         body: prestamosBase.map((p) => {
           const r = resumenDePrestamo(p.id)
           return [
@@ -588,7 +582,7 @@ export default function RrhhPrestamosPage() {
             money(r.aplicado),
             money(r.pendiente),
             p.estado,
-            p.observaciones || '',
+            [p.observaciones, (r.totalCuotas !== round2(r.aplicado + r.pendiente + r.anulado)) ? 'Importes protegidos o sin respaldo excluidos del cobro.' : ''].filter(Boolean).join(' / '),
           ]
         }),
         styles: { fontSize: 6.5 },
@@ -611,6 +605,7 @@ export default function RrhhPrestamosPage() {
   }
 
   const generarPDFEmpleado = async (empleadoId: number) => {
+    if (loading || !datosValidos || saving) return
     setGenerandoPdf(`empleado-${empleadoId}`)
     setMensaje('')
 
@@ -628,13 +623,13 @@ export default function RrhhPrestamosPage() {
       const doc = await crearDocumentoPrestamos('REPORTE INDIVIDUAL DE PRÉSTAMOS')
       const empleadoNombre = emp ? `${emp.codigo} — ${emp.nombre_completo}` : `${prestamosEmpleado[0].empleado_codigo} — ${prestamosEmpleado[0].empleado_nombre}`
       const cuotasEmpleado = prestamosEmpleado.flatMap((p) => (cuotasPorPrestamo.get(p.id) || []).map((c) => ({ ...c, prestamo: p })))
-      const cuotasAplicadas = cuotasEmpleado.filter((c) => c.estado === 'APLICADA')
-      const cuotasPendientes = cuotasEmpleado.filter((c) => c.estado === 'PENDIENTE')
+      const cuotasAplicadas = cuotasEmpleado.filter(c => c.abonado > 0)
+      const cuotasPendientes = cuotasEmpleado.filter(c => c.saldo_habilitado > 0)
       const cuotasAnuladas = cuotasEmpleado.filter((c) => c.estado === 'ANULADA')
 
       const totalPrestado = prestamosEmpleado.reduce((sum, p) => round2(sum + toNum(p.monto_total)), 0)
-      const totalAplicado = cuotasAplicadas.reduce((sum, c) => round2(sum + toNum(c.monto)), 0)
-      const totalPendiente = cuotasPendientes.reduce((sum, c) => round2(sum + toNum(c.monto)), 0)
+      const totalAplicado = cuotasAplicadas.reduce((sum, c) => round2(sum + c.abonado), 0)
+      const totalPendiente = cuotasPendientes.reduce((sum, c) => round2(sum + c.saldo_habilitado), 0)
       const totalAnulado = cuotasAnuladas.reduce((sum, c) => round2(sum + toNum(c.monto)), 0)
 
       doc.setFontSize(9)
@@ -650,8 +645,8 @@ export default function RrhhPrestamosPage() {
         body: [
           ['Préstamos registrados', String(prestamosEmpleado.length)],
           ['Total prestado', money(totalPrestado)],
-          ['Abonos/cuotas aplicadas', money(totalAplicado)],
-          ['Saldo pendiente proyectado', money(totalPendiente)],
+          ['Abonos registrados', money(totalAplicado)],
+          ['Pendiente por cobrar', money(totalPendiente)],
           ['Cuotas anuladas', money(totalAnulado)],
         ],
         styles: { fontSize: 8 },
@@ -662,7 +657,7 @@ export default function RrhhPrestamosPage() {
 
       autoTable(doc, {
         startY: finalYResumen + 8,
-        head: [['Préstamo', 'Fecha', 'Monto', 'Cuotas', 'Abonado', 'Pendiente', 'Estado', 'Observaciones']],
+        head: [['Préstamo', 'Fecha', 'Monto', 'Cuotas', 'Abonos registrados', 'Por cobrar', 'Estado', 'Observaciones']],
         body: prestamosEmpleado.map((p) => {
           const r = resumenDePrestamo(p.id)
           return [
@@ -673,7 +668,7 @@ export default function RrhhPrestamosPage() {
             money(r.aplicado),
             money(r.pendiente),
             p.estado,
-            p.observaciones || '',
+            [p.observaciones, (r.totalCuotas !== round2(r.aplicado + r.pendiente + r.anulado)) ? 'Importes protegidos o sin respaldo excluidos del cobro.' : ''].filter(Boolean).join(' / '),
           ]
         }),
         styles: { fontSize: 7 },
@@ -689,10 +684,10 @@ export default function RrhhPrestamosPage() {
 
       autoTable(doc, {
         startY: finalYPrestamos + 8,
-        head: [['Abonos aplicados', 'Préstamo', 'Cuota', 'Período / fecha de descuento', 'Monto']],
+        head: [['Abonos registrados', 'Préstamo', 'Cuota', 'Período programado', 'Total abonado']],
         body: cuotasAplicadas.length > 0
-          ? cuotasAplicadas.map((c) => ['Aplicado', `#${c.prestamo.id}`, String(c.numero_cuota), c.periodo_texto, money(c.monto)])
-          : [['Sin abonos aplicados', '', '', '', '']],
+          ? cuotasAplicadas.map((c) => [estadoCuota(c), `#${c.prestamo.id}`, String(c.numero_cuota), c.periodo_texto, money(c.abonado)])
+          : [['Sin abonos registrados', '', '', '', '']],
         styles: { fontSize: 7 },
         headStyles: { fillColor: [5, 150, 105] },
         columnStyles: { 4: { halign: 'right' } },
@@ -702,15 +697,21 @@ export default function RrhhPrestamosPage() {
 
       autoTable(doc, {
         startY: finalYAplicadas + 8,
-        head: [['Próximos pagos', 'Préstamo', 'Cuota', 'Período proyectado', 'Monto']],
+        head: [['Cuotas por cobrar', 'Préstamo', 'Cuota', 'Período programado', 'Saldo']],
         body: cuotasPendientes.length > 0
-          ? cuotasPendientes.map((c) => ['Pendiente', `#${c.prestamo.id}`, String(c.numero_cuota), c.periodo_texto, money(c.monto)])
+          ? cuotasPendientes.map((c) => [estadoCuota(c), `#${c.prestamo.id}`, String(c.numero_cuota), c.periodo_texto, money(c.saldo_habilitado)])
           : [['Sin cuotas pendientes', '', '', '', '']],
         styles: { fontSize: 7 },
         headStyles: { fillColor: [185, 28, 28] },
         columnStyles: { 4: { halign: 'right' } },
       })
 
+      const cuotasProtegidas = cuotasEmpleado.filter(c => c.clasificacion === 'HISTORICA_PENDIENTE_PROTEGIDA_NO_COBRAR' || c.clasificacion === 'HISTORICA_APLICADA_SIN_TRAZA_NO_COBRAR')
+      if (cuotasProtegidas.length) {
+        const y = (doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || 100
+        autoTable(doc, { startY: y + 8, head: [['Cuotas excluidas del cobro', 'Préstamo', 'Cuota', 'Monto original']],
+          body: cuotasProtegidas.map(c => [estadoCuota(c), `#${c.prestamo.id}`, String(c.numero_cuota), money(c.monto)]), styles: { fontSize: 7 } })
+      }
       addPdfFooter(doc)
       const codigo = emp?.codigo || prestamosEmpleado[0].empleado_codigo || String(empleadoId)
       doc.save(`reporte_prestamos_${cleanFilePart(codigo)}_${fileStamp()}.pdf`)
@@ -729,7 +730,7 @@ export default function RrhhPrestamosPage() {
           <img src={RRHH_LOGO_URL} alt="Logo Tech Nine" className="h-14" />
           <div>
             <h1 className="text-2xl font-bold">Recursos Humanos — Préstamos</h1>
-            <p className="text-sm text-slate-600">Registra prestamos y programa cuotas. Solo Confirmar pago real en Planillas registra recuperaciones.</p>
+            <p className="text-sm text-slate-600">Registro de préstamos, programación de cuotas y saldos.</p>
           </div>
         </div>
         <Link href="/rrhh" className="bg-slate-700 hover:bg-slate-800 text-white px-4 py-2 rounded">
@@ -793,7 +794,7 @@ export default function RrhhPrestamosPage() {
         </div>
 
         <div className="mt-4 flex gap-2">
-          <button type="button" onClick={guardarPrestamo} disabled={saving} className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-400 text-white px-4 py-2 rounded">
+          <button type="button" onClick={guardarPrestamo} disabled={saving || loading || !datosValidos} className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-400 text-white px-4 py-2 rounded">
             {saving ? 'Guardando...' : 'Crear préstamo y cuotas'}
           </button>
           <button type="button" onClick={() => setForm(emptyForm())} className="bg-slate-200 px-4 py-2 rounded">
@@ -806,7 +807,7 @@ export default function RrhhPrestamosPage() {
         <h2 className="font-semibold mb-4">Préstamos registrados</h2>
 
         <div className="grid md:grid-cols-4 gap-3 mb-4">
-          <input value={busqueda} onChange={(e: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setBusqueda(e.target.value)} placeholder="Buscar empleado, código u observación" className="border p-2 md:col-span-2" />
+          <input value={busqueda} onChange={(e: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setBusqueda(e.target.value)} placeholder="Empleado, código o # de préstamo" className="border p-2 md:col-span-2" />
           <select value={estadoFiltro} onChange={(e: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setEstadoFiltro(e.target.value)} className="border p-2">
             <option value="TODOS">Todos</option>
             <option value="ACTIVO">Activos</option>
@@ -814,11 +815,11 @@ export default function RrhhPrestamosPage() {
             <option value="ANULADO">Anulados</option>
           </select>
           <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={cargarPrestamos} className="bg-blue-600 text-white px-4 py-2 rounded">Actualizar</button>
+            <button type="button" onClick={() => void cargarPrestamos()} disabled={loading || saving} className="bg-blue-600 text-white px-4 py-2 rounded">Actualizar</button>
             <button
               type="button"
               onClick={generarPDFGeneralDeuda}
-              disabled={generandoPdf === 'general' || prestamosFiltrados.length === 0}
+              disabled={generandoPdf === 'general' || loading || saving || !datosValidos || prestamosFiltrados.length === 0}
               className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-400 text-white px-4 py-2 rounded"
             >
               {generandoPdf === 'general' ? 'Generando...' : 'Reporte deuda PDF'}
@@ -827,10 +828,10 @@ export default function RrhhPrestamosPage() {
         </div>
 
         <div className="grid md:grid-cols-4 gap-3 mb-4">
-          <div className="border rounded p-3"><div className="text-xs">Mostrando</div><div className="font-bold">{prestamosFiltrados.length}</div></div>
-          <div className="border rounded p-3"><div className="text-xs">Activo</div><div className="font-bold text-red-600">{money(resumen.activo)}</div></div>
-          <div className="border rounded p-3"><div className="text-xs">Pagado</div><div className="font-bold text-emerald-700">{money(resumen.pagado)}</div></div>
-          <div className="border rounded p-3"><div className="text-xs">Total filtro</div><div className="font-bold">{money(resumen.total)}</div></div>
+          <div className="border rounded p-3"><div className="text-xs">Registros</div><div className="font-bold">{datosValidos ? prestamosFiltrados.length : '—'}</div></div>
+          <div className="border rounded p-3"><div className="text-xs">Pendiente por cobrar</div><div className="font-bold text-red-600">{datosValidos ? money(resumen.pendiente) : '—'}</div></div>
+          <div className="border rounded p-3"><div className="text-xs">Abonos registrados</div><div className="font-bold text-emerald-700">{datosValidos ? money(resumen.abonado) : '—'}</div></div>
+          <div className="border rounded p-3"><div className="text-xs">Total de préstamos</div><div className="font-bold">{datosValidos ? money(resumen.total) : '—'}</div></div>
         </div>
 
         <div className="overflow-auto border rounded">
@@ -847,9 +848,11 @@ export default function RrhhPrestamosPage() {
               </tr>
             </thead>
             <tbody>
-              {prestamosFiltrados.map((p) => {
+              {datosValidos && prestamosFiltrados.map((p) => {
                 const cuotasPrestamo = cuotasPorPrestamo.get(p.id) || []
-                const pendiente = cuotasPrestamo.filter((c) => c.estado === 'PENDIENTE').reduce((sum, c) => sum + toNum(c.monto), 0)
+                const r = resumenCuotas(cuotasPrestamo)
+                const puedeAnular = p.estado === 'ACTIVO' && cuotasPrestamo.length > 0 && cuotasPrestamo.every(c => c.estado === 'PENDIENTE' && c.abonado === 0 && c.clasificacion === 'PENDIENTE_SIN_ABONOS')
+                const tieneProtegidas = cuotasPrestamo.some(c => c.clasificacion === 'HISTORICA_PENDIENTE_PROTEGIDA_NO_COBRAR' || c.clasificacion === 'HISTORICA_APLICADA_SIN_TRAZA_NO_COBRAR')
                 return (
                   <tr key={p.id} className={prestamoSeleccionado === p.id ? 'bg-blue-50' : ''}>
                     <td className="border p-2">#{p.id}</td>
@@ -861,21 +864,23 @@ export default function RrhhPrestamosPage() {
                     <td className="border p-2">{p.fecha}</td>
                     <td className="border p-2 text-right">
                       <div className="font-semibold">{money(p.monto_total)}</div>
-                      <div className="text-xs text-red-600">Pendiente: {money(pendiente)}</div>
+                      <div className="text-xs text-red-600">Por cobrar: {money(r.pendiente)}</div>
+                      <div className="text-xs text-emerald-700">Abonado: {money(r.aplicado)}</div>
+                      {tieneProtegidas && <div className="text-xs text-slate-500">Incluye cuotas excluidas del cobro</div>}
                     </td>
                     <td className="border p-2 text-center">{cuotasPrestamo.length}</td>
                     <td className="border p-2">{p.estado}</td>
                     <td className="border p-2">
                       <div className="flex flex-wrap gap-1">
                         <button type="button" onClick={() => setPrestamoSeleccionado(prestamoSeleccionado === p.id ? null : p.id)} className="bg-slate-700 text-white px-2 py-1 rounded text-xs">Cuotas</button>
-                        <button type="button" onClick={() => generarPDFEmpleado(p.empleado_id)} disabled={generandoPdf === `empleado-${p.empleado_id}`} className="bg-blue-600 disabled:bg-slate-400 text-white px-2 py-1 rounded text-xs">PDF empleado</button>
-                        {p.estado === 'ACTIVO' && <button type="button" onClick={() => anularPrestamo(p)} disabled={saving} className="bg-orange-600 disabled:bg-slate-400 text-white px-2 py-1 rounded text-xs">Anular sin abonos</button>}
+                        <button type="button" onClick={() => generarPDFEmpleado(p.empleado_id)} disabled={generandoPdf === `empleado-${p.empleado_id}` || loading || saving || !datosValidos} className="bg-blue-600 disabled:bg-slate-400 text-white px-2 py-1 rounded text-xs">PDF empleado</button>
+                        {puedeAnular && <button type="button" onClick={() => anularPrestamo(p)} disabled={saving || loading || !datosValidos} className="bg-orange-600 disabled:bg-slate-400 text-white px-2 py-1 rounded text-xs">Anular sin abonos</button>}
                       </div>
                     </td>
                   </tr>
                 )
               })}
-              {!loading && prestamosFiltrados.length === 0 && (
+              {!loading && datosValidos && prestamosFiltrados.length === 0 && (
                 <tr><td colSpan={7} className="p-4 text-slate-600">No hay préstamos con los filtros aplicados.</td></tr>
               )}
               {loading && <tr><td colSpan={7} className="p-4">Cargando...</td></tr>}
@@ -883,15 +888,15 @@ export default function RrhhPrestamosPage() {
           </table>
         </div>
 
-        {prestamoSeleccionado && (
+        {datosValidos && prestamoSeleccionado && (
           <div className="mt-4 border rounded p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <div>
                 <h3 className="font-semibold">Cuotas del préstamo #{prestamoSeleccionado}</h3>
-                <p className="text-xs text-slate-600">Las cuotas aplicadas no se editan. Para cambiar importes, ajusta las cuotas pendientes y guarda todas juntas; no se aplicara ningun pago.</p>
+                <p className="text-xs text-slate-600">Los cambios de programación no registran pagos. Las cuotas con abonos o protegidas no se editan.</p>
               </div>
               {prestamos.find((p) => p.id === prestamoSeleccionado)?.estado === 'ACTIVO' && (
-                <button type="button" onClick={() => guardarCuotasPrestamo(prestamoSeleccionado)} disabled={saving} className="bg-blue-600 disabled:bg-slate-400 text-white px-3 py-2 rounded text-xs">{saving ? 'Guardando...' : 'Guardar cambios de cuotas'}</button>
+                <button type="button" onClick={() => guardarCuotasPrestamo(prestamoSeleccionado)} disabled={saving || loading || !datosValidos} className="bg-blue-600 disabled:bg-slate-400 text-white px-3 py-2 rounded text-xs">{saving ? 'Guardando...' : 'Guardar cambios de cuotas'}</button>
               )}
             </div>
             <div className="overflow-auto">
@@ -900,14 +905,16 @@ export default function RrhhPrestamosPage() {
                   <tr>
                     <th className="border p-2">Cuota</th>
                     <th className="border p-2">Período</th>
-                    <th className="border p-2">Monto</th>
+                    <th className="border p-2">Monto original</th>
+                    <th className="border p-2">Abonos</th>
+                    <th className="border p-2">Saldo por cobrar</th>
                     <th className="border p-2">Estado</th>
                   </tr>
                 </thead>
                 <tbody>
                   {(cuotasPorPrestamo.get(prestamoSeleccionado) || []).map((c) => {
                     const edit = editCuotas[c.id]
-                    const editable = c.estado === 'PENDIENTE' && prestamos.some((p) => p.id === c.prestamo_id && p.estado === 'ACTIVO')
+                    const editable = datosValidos && !loading && c.estado === 'PENDIENTE' && c.clasificacion === 'PENDIENTE_SIN_ABONOS' && prestamos.some((p) => p.id === c.prestamo_id && p.estado === 'ACTIVO')
                     return (
                       <tr key={c.id}>
                         <td className="border p-2 text-center">{c.numero_cuota}</td>
@@ -920,8 +927,12 @@ export default function RrhhPrestamosPage() {
                         <td className="border p-2">
                           <input type="number" min="0.01" step="0.01" disabled={!editable || saving} value={edit?.monto ?? ''} onChange={(e: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => actualizarEditCuota(c.id, { monto: e.target.value })} className="w-full border p-1 text-right disabled:bg-slate-100" />
                         </td>
+                        <td className="border p-2 text-right whitespace-nowrap">{money(c.abonado)}</td>
+                        <td className="border p-2 text-right whitespace-nowrap">{money(c.saldo_habilitado)}
+                          {c.clasificacion === 'HISTORICA_PENDIENTE_PROTEGIDA_NO_COBRAR' && <div className="text-xs text-slate-500">Protegido: {money(saldoPendienteNominal(c))}</div>}
+                        </td>
                         <td className="border p-2">
-                          <span className="font-medium">{c.estado}</span>
+                          <span className="font-medium">{estadoCuota(c)}</span>
                         </td>
                       </tr>
                     )
