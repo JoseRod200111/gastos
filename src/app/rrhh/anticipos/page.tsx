@@ -468,7 +468,6 @@ export default function RrhhAnticiposPage() {
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Link href="/rrhh/anticipos/conciliar" className="bg-blue-700 text-white px-4 py-2 rounded">Vincular erogación</Link>
           <Link href="/rrhh/reportes/anticipos-abonos" className="bg-emerald-700 text-white px-4 py-2 rounded">Ver abonos</Link>
         <Link href="/rrhh" className="bg-slate-700 hover:bg-slate-800 text-white px-4 py-2 rounded">
           Volver a RRHH
