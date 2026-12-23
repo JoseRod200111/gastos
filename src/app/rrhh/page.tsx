@@ -75,9 +75,6 @@ export default function RrhhMenuPage() {
             >
               Registrar anticipos
             </Link>
-            <Link href="/rrhh/anticipos/conciliar" className="block bg-blue-700 hover:bg-blue-800 text-white text-center py-3 rounded">
-              Vincular anticipos de erogaciones
-            </Link>
           </div>
         </section>
 
@@ -89,6 +86,12 @@ export default function RrhhMenuPage() {
               className="block bg-purple-600 hover:bg-purple-700 text-white text-center py-3 rounded"
             >
               Registrar préstamos y cuotas
+            </Link>
+            <Link
+              href="/rrhh/cuotas-pendientes"
+              className="block bg-blue-600 hover:bg-blue-700 text-white text-center py-3 rounded"
+            >
+              Consultar cuotas pendientes
             </Link>
           </div>
         </section>
