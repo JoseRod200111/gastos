@@ -1,337 +1,166 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { supabase } from '@/lib/supabaseClient'
 
-type Empleado = { id: number; codigo: string; nombre_completo: string }
-type Periodo = {
-  id: number; anio: number; mes: number; quincena: number
-  fecha_inicio: string; fecha_fin: string; estado: string
-}
-type Ficha = {
-  id: number; empleado_id: number; periodo_id: number; estado: string
-  prestamos: number; descuentos_ventas: number
-}
-type Padre = { empleado_id: number; fecha: string; estado: string }
 type Tipo = 'PRESTAMO' | 'VENTA_EMPLEADO'
-type Cuota = {
-  id: number; tipo: Tipo; empleado_id: number; periodo_id: number | null
-  monto: number; numero_cuota: number; fecha_deuda: string
-  estado_padre: string; evidencia_cobro: boolean
-}
-type Caso = Cuota & {
-  empleado?: Empleado; origen?: Periodo; fichaOrigen?: Ficha
-  fichaDestino?: Ficha; apta: boolean; situacion: string
-}
+type Empleado = { id: number; codigo: string; nombre_completo: string; estado: string }
+type Periodo = { id: number; anio: number; mes: number; quincena: number; fecha_inicio: string; fecha_fin: string; estado: string }
+type Saldo = { tipo: Tipo; cuota_id: number; deuda_id: number; empleado_id: number; periodo_origen_id: number | null; estado_cuota: string; estado_deuda: string; monto_original: number; abonado_con_traza: number; saldo_matematico: number; saldo_habilitado: number; clasificacion: string }
+type CuotaBase = { id: number; numero_cuota: number; periodo_id: number | null; aplicado_en?: string | null; pago_venta_id?: number | null; aplicado_monto_ventas?: number | null; aplicado_monto_granja?: number | null }
+type Elegible = { tipo: Tipo; cuota_id: number; empleado_id: number; monto: number; periodo_origen_id: number | null; origen_fecha_inicio: string | null }
+type Ficha = { empleado_id: number; estado: string }
+type Fila = { saldo: Saldo; empleado: Empleado; origen?: Periodo; numero: number; porCobrar: number; habilitada: boolean; motivo: string }
 
-const numero = (n: unknown) => Number.isFinite(Number(n)) ? Number(n) : 0
-const dinero = (n: number) => `Q${numero(n).toLocaleString('es-GT', {
-  minimumFractionDigits: 2, maximumFractionDigits: 2,
-})}`
-const periodoTexto = (p?: Periodo) => p
-  ? `${p.anio}-${String(p.mes).padStart(2, '0')} Q${p.quincena}`
-  : 'Sin período'
-const padreUnico = (valor: Padre | Padre[] | null): Padre | undefined =>
-  Array.isArray(valor) ? valor[0] : (valor || undefined)
-const fechaGT = () => {
-  const partes = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Guatemala', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(new Date())
-  const valor = (tipo: string) => partes.find(p => p.type === tipo)?.value || ''
-  return `${valor('year')}-${valor('month')}-${valor('day')}`
+const key = (tipo: Tipo, id: number) => `${tipo}:${Number(id)}`
+const centavos = (v: unknown) => Math.round(Number(v) * 100)
+const dinero = (c: number) => `Q${(c / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+const etiqueta = (p?: Periodo) => p ? `${p.anio}-${String(p.mes).padStart(2, '0')} Q${p.quincena}` : 'Sin período'
+const hoyGT = () => {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Guatemala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
+  return ['year','month','day'].map(k => parts.find(p => p.type === k)?.value).join('-')
+}
+const normalizar = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim()
+
+async function paginas<T>(obtener: (desde: number, hasta: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>, nombre: string): Promise<T[]> {
+  const filas: T[] = []
+  for (let desde = 0; desde < 100000; desde += 500) {
+    const { data, error } = await obtener(desde, desde + 499)
+    if (error) throw new Error(`${nombre}: ${error.message}`)
+    if (!data) throw new Error(`${nombre}: respuesta incompleta.`)
+    filas.push(...data)
+    if (data.length < 500) return filas
+  }
+  throw new Error(`${nombre}: límite de seguridad alcanzado; no se muestran totales parciales.`)
 }
 
 export default function CuotasPendientesPage() {
-  const [empleados, setEmpleados] = useState<Empleado[]>([])
   const [periodos, setPeriodos] = useState<Periodo[]>([])
-  const [fichas, setFichas] = useState<Ficha[]>([])
-  const [cuotas, setCuotas] = useState<Cuota[]>([])
+  const [filas, setFilas] = useState<Fila[]>([])
   const [periodoId, setPeriodoId] = useState('')
   const [busqueda, setBusqueda] = useState('')
-  const [soloPendientesAnteriores, setSoloPendientesAnteriores] = useState(true)
-  const [cargando, setCargando] = useState(false)
-  const [procesando, setProcesando] = useState(false)
-  const [cargado, setCargado] = useState(false)
+  const [tipo, setTipo] = useState('TODOS')
+  const [estadoEmpleado, setEstadoEmpleado] = useState('ACTIVO')
+  const [vista, setVista] = useState('PENDIENTES')
+  const [revision, setRevision] = useState(0)
+  const [cargando, setCargando] = useState(true)
   const [error, setError] = useState('')
-  const [exito, setExito] = useState('')
-  const [seleccion, setSeleccion] = useState('')
-  const [motivo, setMotivo] = useState('')
-  const [confirmado, setConfirmado] = useState(false)
+  const [consulta, setConsulta] = useState<{ periodoId: string; montos: Map<string, number>; revision: number } | null>(null)
+  const [errorPeriodo, setErrorPeriodo] = useState('')
 
-  const cargar = useCallback(async () => {
-    setCargando(true)
-    setError('')
-    try {
-      const [e, p, v, pr, f] = await Promise.all([
-        supabase.from('rrhh_empleados')
-          .select('id,codigo,nombre_completo').order('codigo').range(0, 999),
-        supabase.from('rrhh_periodos_planilla')
-          .select('id,anio,mes,quincena,fecha_inicio,fecha_fin,estado')
-          .order('fecha_inicio', { ascending: false }).range(0, 999),
-        supabase.from('rrhh_descuentos_ventas_cuotas')
-          .select('id,numero_cuota,monto,estado,periodo_id,aplicado_en,pago_venta_id,aplicado_monto_ventas,aplicado_monto_granja,rrhh_descuentos_ventas!inner(empleado_id,estado,fecha)')
-          .eq('estado', 'PENDIENTE').range(0, 999),
-        supabase.from('rrhh_prestamo_cuotas')
-          .select('id,numero_cuota,monto,estado,periodo_id,rrhh_prestamos!inner(empleado_id,estado,fecha)')
-          .eq('estado', 'PENDIENTE').range(0, 999),
-        supabase.from('rrhh_planilla_empleado')
-          .select('id,empleado_id,periodo_id,estado,prestamos,descuentos_ventas')
-          .range(0, 999),
-      ])
-      const respuestas = [
-        ['Empleados', e], ['Períodos', p], ['Ventas a empleados', v],
-        ['Préstamos', pr], ['Fichas de planilla', f],
-      ] as const
-      for (const [nombre, respuesta] of respuestas) {
-        if (respuesta.error) throw new Error(`${nombre}: ${respuesta.error.message}`)
-        if ((respuesta.data || []).length >= 1000) {
-          throw new Error(`${nombre}: se alcanzó el límite de 1000 registros. No se muestran cifras parciales.`)
-        }
-      }
-      const cuotasVentas: Cuota[] = (v.data || []).map(reg => {
-        const padre = padreUnico(reg.rrhh_descuentos_ventas as Padre | Padre[] | null)
-        return {
-          id: numero(reg.id), tipo: 'VENTA_EMPLEADO',
-          empleado_id: numero(padre?.empleado_id),
-          periodo_id: reg.periodo_id == null ? null : numero(reg.periodo_id),
-          numero_cuota: numero(reg.numero_cuota), monto: numero(reg.monto),
-          fecha_deuda: padre?.fecha || '', estado_padre: padre?.estado || '',
-          evidencia_cobro: Boolean(reg.aplicado_en || reg.pago_venta_id ||
-            numero(reg.aplicado_monto_ventas) || numero(reg.aplicado_monto_granja)),
-        }
-      })
-      const cuotasPrestamos: Cuota[] = (pr.data || []).map(reg => {
-        const padre = padreUnico(reg.rrhh_prestamos as Padre | Padre[] | null)
-        return {
-          id: numero(reg.id), tipo: 'PRESTAMO',
-          empleado_id: numero(padre?.empleado_id),
-          periodo_id: reg.periodo_id == null ? null : numero(reg.periodo_id),
-          numero_cuota: numero(reg.numero_cuota), monto: numero(reg.monto),
-          fecha_deuda: padre?.fecha || '', estado_padre: padre?.estado || '',
-          evidencia_cobro: false,
-        }
-      })
-      const listaPeriodos = (p.data || []) as Periodo[]
-      setEmpleados((e.data || []) as Empleado[])
-      setPeriodos(listaPeriodos)
-      setFichas((f.data || []) as Ficha[])
-      setCuotas([...cuotasPrestamos, ...cuotasVentas])
-      setPeriodoId(anterior => anterior && listaPeriodos.some(x => String(x.id) === anterior)
-        ? anterior
-        : String(listaPeriodos.find(x => x.estado === 'ABIERTO' && x.fecha_fin >= fechaGT())?.id ||
-          listaPeriodos[0]?.id || ''))
-      setCargado(true)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo cargar la información.')
-      setCargado(false)
-    } finally {
-      setCargando(false)
+  useEffect(() => {
+    let activo = true
+    async function cargar() {
+      setCargando(true); setError(''); setConsulta(null)
+      try {
+        const [emps, pers, saldos, prestamos, ventas] = await Promise.all([
+          paginas<Empleado>((a,b) => supabase.from('rrhh_empleados').select('id,codigo,nombre_completo,estado').order('id').range(a,b), 'Empleados'),
+          paginas<Periodo>((a,b) => supabase.from('rrhh_periodos_planilla').select('id,anio,mes,quincena,fecha_inicio,fecha_fin,estado').order('fecha_inicio').order('id').range(a,b), 'Períodos'),
+          paginas<Saldo>((a,b) => supabase.rpc('rrhh_cuotas_saldos_control').eq('estado_cuota','PENDIENTE').order('tipo').order('cuota_id').range(a,b), 'Saldos'),
+          paginas<CuotaBase>((a,b) => supabase.from('rrhh_prestamo_cuotas').select('id,numero_cuota,periodo_id').eq('estado','PENDIENTE').order('id').range(a,b), 'Cuotas de préstamos'),
+          paginas<CuotaBase>((a,b) => supabase.from('rrhh_descuentos_ventas_cuotas').select('id,numero_cuota,periodo_id,aplicado_en,pago_venta_id,aplicado_monto_ventas,aplicado_monto_granja').eq('estado','PENDIENTE').order('id').range(a,b), 'Cuotas de ventas'),
+        ])
+        const em = new Map(emps.map(e => [Number(e.id),e]))
+        const pe = new Map(pers.map(p => [Number(p.id),p]))
+        const base = new Map<string, CuotaBase>([...prestamos.map(c => [key('PRESTAMO',c.id),c] as const), ...ventas.map(c => [key('VENTA_EMPLEADO',c.id),c] as const)])
+        if (saldos.length !== base.size || new Set(saldos.map(s => key(s.tipo,s.cuota_id))).size !== base.size) throw new Error('La consulta de saldos está incompleta. Actualiza antes de consultar.')
+        const rows = saldos.map((s): Fila => {
+          const b = base.get(key(s.tipo,s.cuota_id)); const empleado = em.get(Number(s.empleado_id))
+          const origen = s.periodo_origen_id == null ? undefined : pe.get(Number(s.periodo_origen_id))
+          if (!b || !empleado || (s.periodo_origen_id != null && !origen)) throw new Error('No coinciden las cuotas, empleados o períodos. Actualiza.')
+          const saldo = centavos(s.saldo_habilitado), original = centavos(s.monto_original), abonado = centavos(s.abonado_con_traza)
+          if (![saldo,original,abonado].every(Number.isSafeInteger)) throw new Error('Se recibió un importe inválido.')
+          const ventaConEvidencia = s.tipo === 'VENTA_EMPLEADO' && Boolean(b.aplicado_en || b.pago_venta_id || Number(b.aplicado_monto_ventas) || Number(b.aplicado_monto_granja) || abonado)
+          const habilitada = saldo > 0 && !ventaConEvidencia && Boolean(origen)
+          return { saldo:s, empleado, origen, numero:b.numero_cuota, porCobrar:habilitada ? saldo : 0, habilitada,
+            motivo: !origen ? 'Sin quincena asignada' : ventaConEvidencia ? 'Movimiento de venta por verificar' : saldo <= 0 ? 'No habilitada para cobro' : '' }
+        })
+        if (!activo) return
+        setFilas(rows); setPeriodos(pers)
+        setPeriodoId(prev => {
+          if (pers.some(p => String(p.id) === prev)) return prev
+          const hoy = hoyGT()
+          const vigente = pers.find(p => p.estado === 'ABIERTO' && p.fecha_inicio <= hoy && p.fecha_fin >= hoy)
+          const siguiente = pers.find(p => p.estado === 'ABIERTO' && p.fecha_inicio >= hoy)
+          const ultimo = [...pers].reverse().find(p => p.estado === 'ABIERTO')
+          return String((vigente || siguiente || ultimo)?.id ?? '')
+        })
+      } catch (e) { if (activo) { setFilas([]); setError(e instanceof Error ? e.message : 'No se pudo cargar la información.') } }
+      finally { if (activo) setCargando(false) }
     }
-  }, [])
+    void cargar()
+    return () => { activo = false }
+  }, [revision])
 
-  useEffect(() => { void cargar() }, [cargar])
-
-  const destino = periodos.find(p => String(p.id) === periodoId)
-  const destinoValido = Boolean(destino && destino.estado === 'ABIERTO' &&
-    destino.fecha_fin >= fechaGT())
-
-  const casos = useMemo((): Caso[] => {
-    const emps = new Map(empleados.map(e => [e.id, e]))
-    const pers = new Map(periodos.map(p => [p.id, p]))
-    const fichasMap = new Map(fichas.map(f => [`${f.empleado_id}:${f.periodo_id}`, f]))
-    return cuotas.map(c => {
-      const origen = c.periodo_id === null ? undefined : pers.get(c.periodo_id)
-      const fichaOrigen = c.periodo_id === null ? undefined : fichasMap.get(`${c.empleado_id}:${c.periodo_id}`)
-      const fichaDestino = destino ? fichasMap.get(`${c.empleado_id}:${destino.id}`) : undefined
-      const padreValido = c.estado_padre === (c.tipo === 'PRESTAMO' ? 'ACTIVO' : 'PENDIENTE')
-      const anterior = Boolean(destino && (!origen || origen.fecha_inicio < destino.fecha_inicio))
-      const apta = Boolean(destino && destinoValido && anterior && padreValido &&
-        !c.evidencia_cobro && c.monto > 0 && c.fecha_deuda <= destino.fecha_fin &&
-        !fichaOrigen && !fichaDestino)
-      let situacion = 'Programada para la quincena seleccionada o posterior'
-      if (!padreValido || c.evidencia_cobro) situacion = 'Revisar aplicación o estado de deuda'
-      else if (fichaOrigen?.estado === 'PAGADO') situacion = 'Ficha pagada: conciliar antes de cobrar'
-      else if (anterior && (fichaOrigen || fichaDestino)) situacion = 'Necesita ajuste de borradores / fichas'
-      else if (apta) situacion = 'Puede reprogramarse, si NO se descontó realmente'
-      else if (anterior) situacion = 'No disponible para este período'
-      return { ...c, empleado: emps.get(c.empleado_id), origen,
-        fichaOrigen, fichaDestino, apta, situacion }
-    }).sort((a, b) =>
-      (a.empleado?.codigo || '').localeCompare(b.empleado?.codigo || '') ||
-      (a.origen?.fecha_inicio || '').localeCompare(b.origen?.fecha_inicio || '') ||
-      a.id - b.id)
-  }, [empleados, periodos, fichas, cuotas, destino, destinoValido])
-
-  const aptas = casos.filter(c => c.apta)
-  const conFichaPagada = casos.filter(c => c.fichaOrigen?.estado === 'PAGADO')
-  const requierenFicha = casos.filter(c => c.situacion === 'Necesita ajuste de borradores / fichas')
-  const seleccionada = casos.find(c => `${c.tipo}:${c.id}` === seleccion)
-  const visibles = casos.filter(c => {
-    const texto = busqueda.trim().toLocaleLowerCase('es')
-    const coincide = !texto || `${c.empleado?.codigo} ${c.empleado?.nombre_completo} ${c.id} ${c.tipo}`
-      .toLocaleLowerCase('es').includes(texto)
-    const mostrar = !soloPendientesAnteriores ||
-      c.apta || c.situacion.includes('fichas') || c.situacion.includes('Ficha pagada') ||
-      c.situacion.includes('Revisar') || c.situacion.includes('No disponible')
-    return coincide && mostrar
-  })
-  const sumar = (items: Caso[]) => dinero(items.reduce((s, c) => s + c.monto, 0))
-
-  const reprogramar = async () => {
-    const c = seleccionada
-    if (!c || !c.apta || !destino) { setError('La cuota no es apta. Actualiza antes de intentar.'); return }
-    if (!confirmado || motivo.trim().length < 12) {
-      setError('Confirma que NO se descontó y escribe un motivo de al menos 12 caracteres.')
-      return
+  const periodo = periodos.find(p => String(p.id) === periodoId)
+  const periodoAbierto = periodo?.estado === 'ABIERTO'
+  const periodoConsulta = periodo ? `${periodo.anio}:${periodo.mes}:${periodo.quincena}` : ''
+  useEffect(() => {
+    let activo = true
+    setConsulta(null); setErrorPeriodo('')
+    if (cargando || error || !periodoId || !periodoConsulta || !periodoAbierto) return
+    const [anio,mes,quincena] = periodoConsulta.split(':').map(Number)
+    async function cargarElegibles() {
+      try {
+        const [elegibles, fichas] = await Promise.all([
+          paginas<Elegible>((a,b) => supabase.rpc('rrhh_cuotas_auto_elegibles',{p_anio:anio,p_mes:mes,p_quincena:quincena}).order('tipo').order('cuota_id').range(a,b), 'Cuotas de la quincena'),
+          paginas<Ficha>((a,b) => supabase.from('rrhh_planilla_empleado').select('empleado_id,estado').eq('periodo_id',Number(periodoId)).order('id').range(a,b), 'Fichas de la quincena'),
+        ])
+        const cerradas = new Set(fichas.filter(f => f.estado !== 'PENDIENTE').map(f => Number(f.empleado_id)))
+        const montos = new Map<string,number>()
+        for (const c of elegibles) {
+          if (c.periodo_origen_id == null || !c.origen_fecha_inicio || cerradas.has(Number(c.empleado_id))) continue
+          const monto = centavos(c.monto)
+          if (!Number.isSafeInteger(monto) || monto <= 0) throw new Error('Importe de cuota elegible inválido.')
+          montos.set(key(c.tipo,c.cuota_id),monto)
+        }
+        if (activo) setConsulta({periodoId,montos,revision})
+      } catch (e) { if (activo) setErrorPeriodo(e instanceof Error ? e.message : 'No se pudo consultar la quincena.') }
     }
-    if (!window.confirm(`¿Confirmas que NO se descontó esta cuota del salario?\n\n` +
-      `${c.empleado?.codigo} - ${c.empleado?.nombre_completo}\n` +
-      `${c.tipo} #${c.id}: ${dinero(c.monto)}\n` +
-      `${periodoTexto(c.origen)} → ${periodoTexto(destino)}\n\n` +
-      'No se cobrará ni se marcará el salario como pagado.')) return
-    setProcesando(true)
-    setError('')
-    setExito('')
-    try {
-      const { data, error: rpcError } = await supabase.rpc('rrhh_reprogramar_cuota_sin_ficha', {
-        p_tipo: c.tipo,
-        p_cuota_id: c.id,
-        p_periodo_destino: destino.id,
-        p_motivo: motivo.trim(),
-      })
-      if (rpcError) throw new Error(rpcError.message)
-      if (!data || data.ok !== true) throw new Error('La función no confirmó el traslado. Verifica su estado antes de repetir.')
-      const mensaje = `La cuota #${c.id} (${c.tipo}) fue trasladada a ${periodoTexto(destino)}. No se registró ningún pago.`
-      setSeleccion('')
-      setMotivo('')
-      setConfirmado(false)
-      await cargar()
-      setExito(mensaje)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Falló la reprogramación.')
-    } finally {
-      setProcesando(false)
-    }
-  }
+    void cargarElegibles()
+    return () => { activo = false }
+  }, [periodoId, periodoConsulta, periodoAbierto, revision, cargando, error])
 
-  return (
-    <main className="mx-auto max-w-6xl p-4 text-sm text-slate-900">
-      <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
-        <div>
-          <h1 className="text-2xl font-bold">RRHH — Gestión de cuotas pendientes</h1>
-          <p className="text-slate-600">Préstamos y ventas a empleados · cuotas por quincena</p>
-        </div>
-        <div className="flex gap-2">
-          <Link href="/rrhh/planilla" className="rounded bg-slate-800 text-white px-3 py-2">Volver a Planilla</Link>
-          <button type="button" disabled={cargando || procesando} onClick={() => void cargar()}
-            className="rounded bg-blue-700 text-white px-3 py-2 disabled:opacity-50">
-            {cargando ? 'Cargando…' : 'Actualizar'}
-          </button>
-        </div>
-      </div>
-      <div className="border border-amber-300 bg-amber-50 rounded p-3 mb-4">
-        <strong>Importante:</strong> reprogramar únicamente cuotas que efectivamente NO fueron retenidas.
-        Las fichas pagadas requieren conciliación aparte; aquí no se confirman pagos ni se altera una ficha.
-      </div>
-      <section className="border rounded p-4 mb-4 flex flex-wrap gap-4 items-end">
-        <label className="flex flex-col gap-1 font-semibold">Quincena destino
-          <select className="border rounded p-2 font-normal bg-white" value={periodoId}
-            onChange={e => { setPeriodoId(e.target.value); setSeleccion(''); setError('') }}>
-            {periodos.map(p => <option key={p.id} value={p.id}>
-              {periodoTexto(p)} · {p.estado} · #{p.id}
-            </option>)}
-          </select>
-        </label>
-        <label className="flex flex-col gap-1 font-semibold">Buscar empleado o cuota
-          <input className="border rounded p-2 font-normal" placeholder="Código, nombre o número"
-            value={busqueda} onChange={e => setBusqueda(e.target.value)} />
-        </label>
-        <label className="flex items-center gap-2 pb-2">
-          <input type="checkbox" checked={soloPendientesAnteriores}
-            onChange={e => setSoloPendientesAnteriores(e.target.checked)} />
-          Solo cuotas que requieren atención
-        </label>
-      </section>
-      {!destinoValido && cargado && <p className="text-amber-900 mb-3">
-        Selecciona una quincena ABIERTA y vigente para habilitar reprogramaciones.
-      </p>}
-      {error && <p role="alert" className="border border-red-300 bg-red-50 text-red-800 p-3 rounded mb-3">{error}</p>}
-      {exito && <p role="status" className="border border-green-300 bg-green-50 text-green-800 p-3 rounded mb-3">{exito}</p>}
-      {cargado && <>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
-          <div className="border rounded p-3">
-            <p className="text-slate-600">Posibles reprogramaciones sin ficha</p>
-            <p className="text-xl font-bold">{aptas.length} · {sumar(aptas)}</p>
-          </div>
-          <div className="border rounded p-3">
-            <p className="text-slate-600">Requieren ajustar fichas</p>
-            <p className="text-xl font-bold">{requierenFicha.length} · {sumar(requierenFicha)}</p>
-          </div>
-          <div className="border rounded p-3">
-            <p className="text-slate-600">Con ficha pagada por conciliar</p>
-            <p className="text-xl font-bold">{conFichaPagada.length} · {sumar(conFichaPagada)}</p>
-          </div>
-        </div>
-        <p className="mb-2 text-slate-600">Mostrando {visibles.length} de {casos.length} cuotas registradas como pendientes.</p>
-        <div className="border rounded overflow-x-auto">
-          <table className="w-full text-left text-sm border-collapse">
-            <thead className="bg-slate-100"><tr>
-              {['Empleado', 'Tipo', 'Cuota', 'Monto', 'Período origen', 'Ficha', 'Situación', 'Acción'].map(t =>
-                <th key={t} className="p-2 border-b whitespace-nowrap">{t}</th>)}
-            </tr></thead>
-            <tbody>
-              {visibles.map(c => <tr key={`${c.tipo}-${c.id}`} className="border-b align-top">
-                <td className="p-2"><strong>{c.empleado?.codigo || c.empleado_id}</strong>
-                  <div className="text-xs">{c.empleado?.nombre_completo || ''}</div></td>
-                <td className="p-2">{c.tipo === 'PRESTAMO' ? 'Préstamo' : 'Venta a empleado'}</td>
-                <td className="p-2">#{c.id} · {c.numero_cuota}</td>
-                <td className="p-2 font-semibold whitespace-nowrap">{dinero(c.monto)}</td>
-                <td className="p-2 whitespace-nowrap">{periodoTexto(c.origen)}</td>
-                <td className="p-2">{c.fichaOrigen ? `#${c.fichaOrigen.id} · ${c.fichaOrigen.estado}` : 'Sin ficha'}</td>
-                <td className="p-2">{c.situacion}</td>
-                <td className="p-2">{c.apta
-                  ? <button type="button" disabled={procesando}
-                      className="bg-blue-700 text-white rounded px-3 py-1 disabled:opacity-50"
-                      onClick={() => { setSeleccion(`${c.tipo}:${c.id}`); setMotivo(''); setConfirmado(false); setError('') }}>
-                      Reprogramar
-                    </button>
-                  : <span className="text-xs text-slate-500">No disponible</span>}</td>
-              </tr>)}
-              {visibles.length === 0 && <tr><td colSpan={8} className="p-4 text-slate-500 text-center">
-                No hay cuotas para estos filtros.
-              </td></tr>}
-            </tbody>
-          </table>
-        </div>
-        {seleccionada && <section className="mt-5 border border-blue-300 bg-blue-50 rounded p-4">
-          <div className="flex justify-between gap-3 items-center">
-            <h2 className="text-lg font-bold">Reprogramar una cuota</h2>
-            <button type="button" disabled={procesando} onClick={() => setSeleccion('')}
-              className="border rounded px-3 py-1 bg-white">Cerrar</button>
-          </div>
-          <p className="mt-2"><strong>{seleccionada.empleado?.codigo} — {seleccionada.empleado?.nombre_completo}</strong>
-            {' '}· {seleccionada.tipo} #{seleccionada.id} · <strong>{dinero(seleccionada.monto)}</strong></p>
-          <p className="text-slate-700">Origen: {periodoTexto(seleccionada.origen)} · Destino: {periodoTexto(destino)}</p>
-          <label className="block mt-3 font-semibold">Motivo obligatorio (mínimo 12 caracteres)
-            <textarea value={motivo} onChange={e => setMotivo(e.target.value)} maxLength={500} rows={2}
-              className="mt-1 border rounded w-full p-2 bg-white font-normal"
-              placeholder="Ejemplo: Se confirmó que esta cuota no fue retenida en la quincena original" />
-          </label>
-          <label className="flex gap-2 items-start mt-3">
-            <input type="checkbox" checked={confirmado} onChange={e => setConfirmado(e.target.checked)} className="mt-1" />
-            <span><strong>Confirmo que revisé el pago del salario y esta cuota NO fue descontada.</strong>
-              {' '}Si ya se descontó, no debe trasladarse porque podría cobrarse dos veces.</span>
-          </label>
-          <button type="button" onClick={() => void reprogramar()}
-            disabled={procesando || !confirmado || motivo.trim().length < 12 || !seleccionada.apta}
-            className="mt-3 bg-blue-800 text-white rounded px-4 py-2 disabled:opacity-50">
-            {procesando ? 'Procesando…' : 'Confirmar reprogramación'}
-          </button>
-          <p className="text-xs text-slate-600 mt-2">Esta acción solo cambia la quincena asignada a la cuota.
-            No registra pagos ni modifica salarios guardados.</p>
-        </section>}
-      </>}
-    </main>
-  )
+  const listo = !cargando && !error && Boolean(consulta && consulta.periodoId === periodoId && consulta.revision === revision && periodoAbierto)
+  const montos = listo ? consulta!.montos : null
+  const filtradas = useMemo(() => filas.filter(f => {
+    const q = normalizar(busqueda)
+    return (tipo === 'TODOS' || f.saldo.tipo === tipo) && (estadoEmpleado === 'TODOS' || f.empleado.estado === estadoEmpleado) &&
+      (!q || normalizar(`${f.empleado.codigo} ${f.empleado.nombre_completo} ${f.saldo.deuda_id} ${f.saldo.cuota_id}`).includes(q))
+  }).sort((a,b) => a.empleado.codigo.localeCompare(b.empleado.codigo,'es',{numeric:true}) || (a.origen?.fecha_inicio || '').localeCompare(b.origen?.fecha_inicio || '') || Number(a.saldo.cuota_id)-Number(b.saldo.cuota_id)), [filas,busqueda,tipo,estadoEmpleado])
+  const candidatas = filtradas.filter(f => f.habilitada)
+  const montoQuincena = (f: Fila) => f.empleado.estado === 'ACTIVO' && f.habilitada ? montos?.get(key(f.saldo.tipo,f.saldo.cuota_id)) || 0 : 0
+  const elegibles = candidatas.filter(f => montoQuincena(f)>0)
+  const visibles = vista === 'QUINCENA' ? elegibles : vista === 'EXCLUIDAS' ? filtradas.filter(f => !f.habilitada) : candidatas
+  const total = candidatas.reduce((a,f)=>a+f.porCobrar,0)
+  const totalQuincena = elegibles.reduce((a,f)=>a+montoQuincena(f),0)
+  const datosListos = !cargando && !error
+  const input = 'border rounded px-3 py-2 bg-white w-full'
+
+  return <main className="mx-auto max-w-6xl p-4 text-sm text-slate-900">
+    <header className="flex flex-wrap items-center justify-between gap-3 mb-4">
+      <div className="flex items-center gap-3"><img src="/Logo%20Tech%209_Fondo%20Transparente.png" alt="Tech Nine" className="w-12 h-12 object-contain"/><div><h1 className="text-xl font-bold">Recursos Humanos — Cuotas pendientes</h1><p className="text-slate-600">Consulta de saldos y descuentos disponibles por quincena.</p></div></div>
+      <div className="flex flex-wrap gap-2"><Link href="/rrhh" className="rounded bg-slate-700 text-white px-3 py-2">Volver a RRHH</Link><Link href="/rrhh/planilla" className="rounded bg-slate-800 text-white px-3 py-2">Ir a Planilla</Link><button disabled={cargando} onClick={()=>{setConsulta(null);setRevision(r=>r+1)}} className="rounded bg-blue-700 text-white px-3 py-2 disabled:opacity-50">Actualizar</button></div>
+    </header>
+    <section className="border rounded p-3 mb-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <label>Quincena a consultar<select className={input} value={periodoId} onChange={e=>{setConsulta(null);setPeriodoId(e.target.value)}} disabled={cargando}><option value="">Seleccionar quincena</option>{periodos.map(p=><option key={p.id} value={p.id}>{etiqueta(p)} · {p.estado}</option>)}</select></label>
+      <label>Empleado o deuda<input className={input} placeholder="Código, nombre o número" value={busqueda} onChange={e=>setBusqueda(e.target.value)}/></label>
+      <label>Tipo<select className={input} value={tipo} onChange={e=>setTipo(e.target.value)}><option value="TODOS">Todos</option><option value="PRESTAMO">Préstamos</option><option value="VENTA_EMPLEADO">Ventas a empleados</option></select></label>
+      <label>Estado del empleado<select className={input} value={estadoEmpleado} onChange={e=>setEstadoEmpleado(e.target.value)}><option value="ACTIVO">Activos</option><option value="BAJA">De baja</option><option value="TODOS">Todos</option></select></label>
+    </section>
+    {error && <p role="alert" className="border border-red-300 bg-red-50 text-red-800 p-3 mb-3 rounded">{error}</p>}
+    {errorPeriodo && <p role="alert" className="border border-red-300 bg-red-50 text-red-800 p-3 mb-3 rounded">{errorPeriodo}</p>}
+    {datosListos && !periodoAbierto && <p className="mb-3 text-slate-600">Selecciona un período abierto para consultar descuentos disponibles.</p>}
+    <section className="grid grid-cols-2 lg:grid-cols-4 gap-2 mb-3">
+      {[['Cuotas pendientes',datosListos ? candidatas.length : '—'],['Pendiente por cobrar',datosListos ? dinero(total) : '—'],['Cuotas elegibles',listo ? elegibles.length : '—'],['Disponible en quincena',listo ? dinero(totalQuincena) : '—']].map(([titulo,valor])=><div key={titulo} className="border rounded p-3"><p className="text-xs text-slate-600">{titulo}</p><p className="text-lg font-bold">{valor}</p></div>)}
+    </section>
+    <p className="text-slate-600 text-xs mb-3">El arrastre es automático y conserva la quincena original. El importe disponible es una referencia antes de elegir abonos parciales en Planilla; no representa un cobro confirmado. Las cuotas no habilitadas no se suman al saldo cobrable. Los empleados de baja no se incluyen en la planilla activa.</p>
+    <div className="flex flex-wrap justify-between items-center gap-2 mb-2"><label>Mostrar <select value={vista} onChange={e=>setVista(e.target.value)} className="border rounded p-2 ml-1"><option value="PENDIENTES">Cuotas pendientes</option><option value="QUINCENA">Elegibles en la quincena</option><option value="EXCLUIDAS">Cuotas no habilitadas</option></select></label><span className="text-slate-600">{datosListos && (vista !== 'QUINCENA' || listo) ? `${visibles.length} cuotas` : '—'}</span></div>
+    <div className="border rounded overflow-x-auto"><table className="w-full text-left border-collapse"><thead className="bg-slate-200"><tr>{['Empleado','Tipo / deuda','Cuota','Período original','Monto','Abonado','Por cobrar','Disponible en quincena','Situación'].map(t=><th key={t} className="p-2 border-b whitespace-nowrap">{t}</th>)}</tr></thead><tbody>
+      {datosListos && (vista !== 'QUINCENA' || listo) && visibles.map(f=>{const s=f.saldo; const disponible=montoQuincena(f); const situacion=!f.habilitada ? f.motivo : f.empleado.estado!=='ACTIVO' ? 'Empleado de baja o inactivo' : !listo ? 'Quincena sin verificar' : disponible>0 ? 'Elegible' : f.origen && periodo && f.origen.fecha_inicio>periodo.fecha_inicio ? 'Programada para después' : 'No elegible en esta quincena'; return <tr key={key(s.tipo,s.cuota_id)} className="border-b align-top"><td className="p-2"><strong>{f.empleado.codigo}</strong><div>{f.empleado.nombre_completo}</div></td><td className="p-2">{s.tipo==='PRESTAMO'?'Préstamo':'Venta'} #{s.deuda_id}</td><td className="p-2">{f.numero}</td><td className="p-2 whitespace-nowrap">{etiqueta(f.origen)}</td><td className="p-2 whitespace-nowrap">{dinero(centavos(s.monto_original))}</td><td className="p-2 whitespace-nowrap">{dinero(centavos(s.abonado_con_traza))}</td><td className="p-2 font-semibold whitespace-nowrap">{f.habilitada?dinero(f.porCobrar):'—'}</td><td className="p-2 whitespace-nowrap">{listo?dinero(disponible):'—'}</td><td className="p-2">{situacion}</td></tr>})}
+      {(!datosListos || (vista==='QUINCENA'&&!listo) || visibles.length===0) && <tr><td colSpan={9} className="p-5 text-center text-slate-600">{cargando?'Cargando cuotas…':error?'No se pudo verificar la información.':vista==='QUINCENA'&&!listo?'Quincena sin verificar.':'No hay cuotas con los filtros seleccionados.'}</td></tr>}
+    </tbody></table></div>
+    <p className="mt-3 text-xs text-slate-600">Para modificar una programación por una razón administrativa, utiliza el detalle de cuotas en <Link className="text-blue-700 underline" href="/rrhh/prestamos">Préstamos</Link> o consulta <Link className="text-blue-700 underline" href="/rrhh/descuentos-ventas">Ventas a empleados</Link>. Esta pantalla no modifica datos.</p>
+  </main>
 }
