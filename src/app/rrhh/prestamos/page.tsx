@@ -77,6 +77,8 @@ type FormState = {
   observaciones: string
 }
 
+type FichaCerrada = { empleado_id: number; periodo_id: number }
+
 type EditCuotaState = {
   id: number
   monto: string
@@ -202,6 +204,7 @@ export default function RrhhPrestamosPage() {
   const [empleados, setEmpleados] = useState<Empleado[]>([])
   const [periodos, setPeriodos] = useState<Periodo[]>([])
   const [prestamos, setPrestamos] = useState<Prestamo[]>([])
+  const [fichasCerradas, setFichasCerradas] = useState<FichaCerrada[]>([])
   const [cuotas, setCuotas] = useState<Cuota[]>([])
   const [form, setForm] = useState<FormState>(emptyForm())
   const [editCuotas, setEditCuotas] = useState<Record<number, EditCuotaState>>({})
@@ -231,6 +234,16 @@ export default function RrhhPrestamosPage() {
     return map
   }, [cuotas])
 
+  const periodosCerrados = useMemo(() => new Set(fichasCerradas.map(f => `${f.empleado_id}:${f.periodo_id}`)), [fichasCerradas])
+  const seleccionado = prestamos.find(p => p.id === prestamoSeleccionado)
+  const cuotasSeleccionadas = prestamoSeleccionado === null ? [] : (cuotasPorPrestamo.get(prestamoSeleccionado) || [])
+  const huboCambios = cuotasSeleccionadas.some(c => {
+    const e = editCuotas[c.id]
+    return c.estado === 'PENDIENTE' && !!e && (e.monto.trim() === '' || Number(e.monto) !== toNum(c.monto) || e.periodo_id !== (c.periodo_id == null ? '' : String(c.periodo_id)))
+  })
+  const totalProgramado = round2(cuotasSeleccionadas.reduce((total, c) => total + (c.estado === 'PENDIENTE' ? toNum(editCuotas[c.id]?.monto) : toNum(c.monto)), 0))
+  const diferenciaProgramada = round2(totalProgramado - toNum(seleccionado?.monto_total))
+
   const prestamosFiltrados = useMemo(() => {
     const q = busqueda.trim().toLowerCase()
     return prestamos.filter((p) => {
@@ -259,7 +272,7 @@ export default function RrhhPrestamosPage() {
     setDatosValidos(false)
     setMensaje('')
     try {
-      const [empRows, perRows, prestBase, cuotaBase, saldos] = await Promise.all([
+      const [empRows, perRows, prestBase, cuotaBase, saldos, cerradas] = await Promise.all([
         cargarPaginas<Empleado>((desde, hasta) => supabase.from('rrhh_empleados')
           .select('id,codigo,nombre_completo,estado').order('nombre_completo').order('id').range(desde, hasta), 'empleados'),
         cargarPaginas<Periodo>((desde, hasta) => supabase.from('rrhh_periodos_planilla')
@@ -270,6 +283,8 @@ export default function RrhhPrestamosPage() {
           .select('id,prestamo_id,numero_cuota,periodo_id,monto,estado').order('id').range(desde, hasta), 'cuotas'),
         cargarPaginas<SaldoCuota>((desde, hasta) => supabase.rpc('rrhh_cuotas_saldos_control')
           .eq('tipo', 'PRESTAMO').order('cuota_id').range(desde, hasta), 'saldos de cuotas'),
+        cargarPaginas<FichaCerrada>((desde, hasta) => supabase.from('rrhh_planilla_empleado')
+          .select('empleado_id,periodo_id').in('estado', ['PAGADO', 'ANULADO']).order('id').range(desde, hasta), 'fichas cerradas'),
       ])
       const emps = new Map(empRows.map(e => [Number(e.id), e]))
       const pers = new Map(perRows.map(p => [Number(p.id), p]))
@@ -297,6 +312,7 @@ export default function RrhhPrestamosPage() {
       })
       const edits: Record<number, EditCuotaState> = {}
       cuotaRows.forEach(c => { edits[c.id] = { id: c.id, monto: String(c.monto), periodo_id: c.periodo_id ? String(c.periodo_id) : '' } })
+      setFichasCerradas(cerradas)
       setEmpleados(empRows)
       setPeriodos(perRows)
       setPrestamos(prestRows)
@@ -306,6 +322,7 @@ export default function RrhhPrestamosPage() {
       return true
     } catch (err) {
       console.error(err)
+      setFichasCerradas([])
       setPrestamos([])
       setCuotas([])
       setEditCuotas({})
@@ -420,15 +437,33 @@ export default function RrhhPrestamosPage() {
         setMensaje(`La cuota #${cuota.numero_cuota} debe tener un importe positivo con hasta dos decimales.`)
         return
       }
+      const periodoId = edit.periodo_id ? Number(edit.periodo_id) : null
+      const cambio = monto !== toNum(cuota.monto) || periodoId !== (cuota.periodo_id == null ? null : Number(cuota.periodo_id))
+      if (cambio) {
+        const periodo = periodos.find(p => Number(p.id) === periodoId)
+        if (!periodo || periodo.estado !== 'ABIERTO' || periodo.fecha_fin < prestamo.fecha || periodosCerrados.has(`${prestamo.empleado_id}:${periodo.id}`)) {
+          setMensaje(`Selecciona una quincena válida y abierta para la cuota #${cuota.numero_cuota}.`)
+          return
+        }
+      }
       payload.push({
         id: cuota.id,
         monto,
-        periodo_id: edit.periodo_id ? Number(edit.periodo_id) : null,
+        periodo_id: periodoId,
         monto_original: cuota.monto,
         periodo_original: cuota.periodo_id,
       })
     }
-    if (!confirm('¿Guardar la programacion? Los importes pendientes, mas los ya cobrados, deben sumar el prestamo original. Esto NO aplica ni cobra cuotas.')) return
+    const total = round2(payload.reduce((sum, c) => sum + c.monto, 0) + (cuotasPorPrestamo.get(prestamoId) || []).filter(c => c.estado === 'APLICADA').reduce((sum, c) => sum + toNum(c.monto), 0))
+    if (total !== round2(toNum(prestamo.monto_total))) {
+      setMensaje('Los montos originales de las cuotas deben sumar el capital del préstamo. Ajusta la programación sin cambiar el total.')
+      return
+    }
+    if (!payload.some(c => c.monto !== toNum(c.monto_original) || c.periodo_id !== (c.periodo_original == null ? null : Number(c.periodo_original)))) {
+      setMensaje('No hay cambios de programación para guardar.')
+      return
+    }
+    if (!confirm('¿Guardar la programación? Se conservará el capital original. Esto no registra cobros. Si hay una planilla guardada, vuelve a cargarla y guardarla antes de pagar.')) return
     setSaving(true)
     setMensaje('')
     try {
@@ -896,8 +931,13 @@ export default function RrhhPrestamosPage() {
                 <p className="text-xs text-slate-600">Los cambios de programación no registran pagos. Las cuotas con abonos o protegidas no se editan.</p>
               </div>
               {prestamos.find((p) => p.id === prestamoSeleccionado)?.estado === 'ACTIVO' && (
-                <button type="button" onClick={() => guardarCuotasPrestamo(prestamoSeleccionado)} disabled={saving || loading || !datosValidos} className="bg-blue-600 disabled:bg-slate-400 text-white px-3 py-2 rounded text-xs">{saving ? 'Guardando...' : 'Guardar cambios de cuotas'}</button>
+                <button type="button" onClick={() => guardarCuotasPrestamo(prestamoSeleccionado)} disabled={saving || loading || !datosValidos || !huboCambios || diferenciaProgramada !== 0} className="bg-blue-600 disabled:bg-slate-400 text-white px-3 py-2 rounded text-xs">{saving ? 'Guardando...' : 'Guardar cambios de cuotas'}</button>
               )}
+            </div>
+            <div className="flex flex-wrap gap-x-6 gap-y-1 mb-3 text-xs">
+              <span>Capital original: <strong>{money(seleccionado?.monto_total)}</strong></span>
+              <span>Total programado: <strong>{money(totalProgramado)}</strong></span>
+              {diferenciaProgramada !== 0 && <span className="text-red-700 font-semibold">{diferenciaProgramada > 0 ? 'Exceso' : 'Falta por distribuir'}: {money(Math.abs(diferenciaProgramada))}</span>}
             </div>
             <div className="overflow-auto">
               <table className="w-full text-sm border-collapse">
@@ -907,7 +947,7 @@ export default function RrhhPrestamosPage() {
                     <th className="border p-2">Período</th>
                     <th className="border p-2">Monto original</th>
                     <th className="border p-2">Abonos</th>
-                    <th className="border p-2">Saldo por cobrar</th>
+                    <th className="border p-2">Saldo por cobrar registrado</th>
                     <th className="border p-2">Estado</th>
                   </tr>
                 </thead>
@@ -919,10 +959,12 @@ export default function RrhhPrestamosPage() {
                       <tr key={c.id}>
                         <td className="border p-2 text-center">{c.numero_cuota}</td>
                         <td className="border p-2">
-                          <select value={edit?.periodo_id || ''} disabled={!editable || saving} onChange={(e: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => actualizarEditCuota(c.id, { periodo_id: e.target.value })} className="w-full border p-1 disabled:bg-slate-100">
-                            <option value="">Sin período</option>
-                            {periodos.filter((p) => p.estado === 'ABIERTO' || p.id === c.periodo_id).map((p) => <option key={p.id} value={p.id}>{periodoLabel(p)}{p.estado !== 'ABIERTO' ? ` [${p.estado}]` : ''}</option>)}
-                          </select>
+                          {!editable ? <span className="text-slate-600 text-xs">{c.periodo_texto}</span> : (
+                            <select value={edit?.periodo_id || ''} disabled={saving} onChange={(e: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => actualizarEditCuota(c.id, { periodo_id: e.target.value })} className="w-full border p-1 disabled:bg-slate-100">
+                              <option value="" disabled>Selecciona quincena</option>
+                              {periodos.filter(p => Number(p.id) === Number(c.periodo_id) || (p.estado === 'ABIERTO' && !!seleccionado && p.fecha_fin >= seleccionado.fecha && !periodosCerrados.has(`${seleccionado.empleado_id}:${p.id}`))).map(p => <option key={p.id} value={p.id}>{periodoLabel(p)}{p.estado !== 'ABIERTO' ? ` [${p.estado}]` : ''}</option>)}
+                            </select>
+                          )}
                         </td>
                         <td className="border p-2">
                           <input type="number" min="0.01" step="0.01" disabled={!editable || saving} value={edit?.monto ?? ''} onChange={(e: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => actualizarEditCuota(c.id, { monto: e.target.value })} className="w-full border p-1 text-right disabled:bg-slate-100" />
