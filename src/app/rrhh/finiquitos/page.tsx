@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
+import { jsPDF } from 'jspdf'
 import { supabase } from '@/lib/supabaseClient'
 
 type Empleado = {
@@ -86,7 +87,7 @@ const emptyForm = (): FormState => ({
   monto_total: '',
   monto_letras: '',
   observaciones: '',
-  estado: 'EMITIDO',
+  estado: 'BORRADOR',
 })
 
 const toNum = (value: string | number | null | undefined) => {
@@ -232,9 +233,13 @@ const fechaLegal = (lugar: string, fecha: string) => {
   return `${lugar.toUpperCase()}, ${numeroEnteroALetras(day)} (${day}) DE ${meses[month - 1]} DEL AÑO ${numeroEnteroALetras(year)} (${year})`
 }
 
+const esReciboSalario = (tipo: string) => ['RECIBO DE SALARIO POR DESPIDO', 'RECIBO DE SALARIO POR RENUNCIA', 'RECIBO DE SALARIO'].includes(tipo.trim().toUpperCase())
+
 const buildFiniquitoHtml = (form: FormState) => {
   const montoLetras = form.monto_letras.trim() || quetzalesALetras(form.monto_total)
   const dpi = form.dpi.trim() || 'SIN DPI REGISTRADO'
+  const parcial = esReciboSalario(form.tipo_finiquito)
+  const titulo = parcial ? `Recibo de salario por ${form.motivo_baja}` : `Finiquito laboral por ${form.tipo_finiquito}`
 
   return `
 <!doctype html>
@@ -266,8 +271,18 @@ const buildFiniquitoHtml = (form: FormState) => {
 <body>
 <div class="doc">
   <div class="no-print"><button onclick="window.print()">Imprimir / Guardar PDF</button></div>
-  <h1>Finiquito laboral por ${escapeHtml(form.tipo_finiquito)}</h1>
+  <h1>${escapeHtml(titulo)}</h1>
   <div class="fecha">${escapeHtml(fechaLegal(form.lugar, form.fecha_documento))}</div>
+  ${parcial ? `
+  <h2>Pago a cuenta de salario por días trabajados</h2>
+  <p>Yo, <strong>${escapeHtml(form.nombre_empleado)}</strong>, identificado(a) con DPI número <strong>${escapeHtml(dpi)}</strong>, hago constar mediante mi firma y únicamente al recibir el dinero, que recibí de <strong>${escapeHtml(form.empresa_nombre)}</strong>, en ${escapeHtml(form.forma_pago)}, la cantidad de:</p>
+  <div class="monto">${escapeHtml(money(form.monto_total))}</div>
+  <div class="letras">(${escapeHtml(montoLetras)})</div>
+  <p>El importe corresponde a un pago a cuenta de salario por días trabajados. La relación laboral inició el ${escapeHtml(fechaLarga(form.fecha_ingreso))} y terminó el ${escapeHtml(fechaLarga(form.fecha_salida))}, por ${escapeHtml(form.motivo_baja)}.</p>
+  ${form.observaciones.trim() ? `<p><strong>Detalle:</strong> ${escapeHtml(form.observaciones)}</p>` : ''}
+  <p>Este recibo acredita exclusivamente la cantidad efectivamente entregada y no constituye un finiquito total, renuncia de derechos ni declaración de solvencia por prestaciones, diferencias salariales u otros conceptos que correspondan.</p>
+  <p>Fecha efectiva de recepción: __________________________</p>
+  ` : `
   <h2>Finiquito laboral, ${escapeHtml(form.tipo_finiquito)} y recibo de pago total</h2>
 
   <p>Yo, <strong>${escapeHtml(form.nombre_empleado)}</strong>, ${escapeHtml(form.descripcion_personal)}, me identifico con Documento Personal de Identificación -DPI- número <strong>${escapeHtml(dpi)}</strong>, por medio del presente documento <strong>HAGO CONSTAR:</strong></p>
@@ -297,6 +312,7 @@ const buildFiniquitoHtml = (form: FormState) => {
 
   <p>Para los efectos legales correspondientes, firmo el presente <strong>FINIQUITO LABORAL POR ${escapeHtml(form.tipo_finiquito)} Y RECIBO DE PAGO TOTAL</strong>, en el lugar y fecha indicados.</p>
 
+  `}
   <div class="firma">
     <div class="linea"></div>
     <div><strong>${escapeHtml(form.nombre_empleado)}</strong></div>
@@ -386,7 +402,7 @@ export default function RrhhFiniquitosPage() {
       fecha_ingreso: empleado.fecha_ingreso || '',
       fecha_salida: empleado.fecha_baja || todayISO(),
       motivo_baja: empleado.motivo_baja || 'RENUNCIA VOLUNTARIA',
-      tipo_finiquito: empleado.motivo_baja || 'RENUNCIA VOLUNTARIA',
+      tipo_finiquito: /DESPIDO/i.test(empleado.motivo_baja || '') ? 'RECIBO DE SALARIO POR DESPIDO' : 'RECIBO DE SALARIO POR RENUNCIA',
       monto_letras: '',
     })
   }
@@ -441,21 +457,67 @@ export default function RrhhFiniquitosPage() {
         }
       : form
 
+    if (data.estado === 'ANULADO') {
+      setMensaje('No se puede descargar un documento anulado.')
+      return
+    }
+    if (!esReciboSalario(data.tipo_finiquito) && /DESPIDO/i.test(`${data.tipo_finiquito} ${data.motivo_baja}`)) {
+      setMensaje('La plantilla de finiquito total no es válida para despido. Usa RECIBO DE SALARIO POR DESPIDO solo para pagos salariales parciales, o revisa la liquidación completa antes de emitirla.')
+      return
+    }
     if (!data.nombre_empleado || !data.fecha_ingreso || !data.fecha_salida) {
       setMensaje('Completa empleado, fecha de ingreso y fecha de salida antes de imprimir.')
       return
     }
 
-    const win = window.open('', '_blank')
-    if (!win) {
-      setMensaje('El navegador bloqueó la ventana de impresión. Permite pop-ups para este sitio.')
+    if (!data.monto_total.trim() || !Number.isFinite(Number(data.monto_total)) || Number(data.monto_total) < 0 || data.fecha_salida < data.fecha_ingreso) {
+      setMensaje('Completa un monto válido y revisa las fechas antes de descargar.')
       return
     }
-
-    win.document.write(buildFiniquitoHtml(data))
-    win.document.close()
-    win.focus()
-    setTimeout(() => win.print(), 400)
+    try {
+      const doc = new jsPDF({ unit: 'mm', format: 'letter' })
+      const ancho = doc.internal.pageSize.getWidth()
+      const alto = doc.internal.pageSize.getHeight()
+      const margen = 19
+      let y = 22
+      const escribir = (texto: string, tam = 11, negrita = false, centrado = false) => {
+        doc.setFont('helvetica', negrita ? 'bold' : 'normal')
+        doc.setFontSize(tam)
+        const lineas = doc.splitTextToSize(texto, ancho - 2 * margen) as string[]
+        const paso = tam * 0.48
+        for (const linea of lineas) {
+          if (y + paso > alto - 19) { doc.addPage(); y = 22 }
+          doc.text(linea, centrado ? ancho / 2 : margen, y, { align: centrado ? 'center' : 'left' })
+          y += paso
+        }
+        y += 3
+      }
+      const html = new DOMParser().parseFromString(buildFiniquitoHtml(data), 'text/html')
+      const contenido = html.querySelector('.doc')
+      if (!contenido) throw new Error('No se pudo preparar el documento.')
+      for (const el of Array.from(contenido.children)) {
+        if (el.classList.contains('no-print') || el.classList.contains('firma')) continue
+        if (el.tagName === 'UL') {
+          for (const li of Array.from(el.children)) escribir('- ' + (li.textContent || '').trim())
+        } else {
+          const titulo = ['H1', 'H2'].includes(el.tagName)
+          const centrado = titulo || ['fecha', 'monto', 'letras'].some(c => el.classList.contains(c))
+          escribir((el.textContent || '').replace(/\s+/g, ' ').trim(), titulo ? 13 : el.classList.contains('monto') ? 16 : 11, centrado, centrado)
+        }
+      }
+      if (y + 42 > alto - 19) { doc.addPage(); y = 22 }
+      y += 17
+      doc.line(ancho / 2 - 55, y, ancho / 2 + 55, y)
+      y += 7
+      escribir(data.nombre_empleado, 11, true, true)
+      escribir(`DPI No. ${data.dpi || 'SIN DPI REGISTRADO'}`, 10, false, true)
+      escribir('Firma del trabajador', 10, false, true)
+      const nombre = data.nombre_empleado.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9]+/g, '_')
+      doc.save(`${esReciboSalario(data.tipo_finiquito) ? 'Recibo_salario' : 'Finiquito'}_${nombre}_${data.fecha_salida}.pdf`)
+      setMensaje('PDF generado. La descarga no registra ni confirma un pago.')
+    } catch (err) {
+      setMensaje(`No se pudo generar el PDF: ${err instanceof Error ? err.message : String(err)}`)
+    }
   }
 
   const guardarFiniquito = async () => {
@@ -472,11 +534,15 @@ export default function RrhhFiniquitosPage() {
       return
     }
 
-    if (toNum(form.monto_total) < 0) {
-      setMensaje('El monto no puede ser negativo.')
+    if (!form.monto_total.trim() || !Number.isFinite(Number(form.monto_total)) || Number(form.monto_total) < 0 || form.fecha_salida < form.fecha_ingreso) {
+      setMensaje('Completa un monto válido y revisa las fechas.')
       return
     }
 
+    if (!form.id && finiquitos.some(f => f.empleado_id === empleadoId && f.estado !== 'ANULADO' && f.fecha_salida === form.fecha_salida)) {
+      setMensaje('Ya existe un documento para esta fecha de salida. Usa Editar en el registro existente.')
+      return
+    }
     setSaving(true)
 
     const sessionRes = await supabase.auth.getUser()
@@ -517,10 +583,14 @@ export default function RrhhFiniquitosPage() {
       return
     }
 
+    setForm(prev => ({ ...prev, id: Number(guardarRes.data.id) }))
     let observacionAuditoria = 'Finiquito guardado como borrador; el estado del empleado no cambió.'
     let mensajeFinal = 'Finiquito guardado como borrador. El empleado mantiene su estado actual.'
 
-    if (form.estado === 'EMITIDO' || form.estado === 'ANULADO') {
+    if (esReciboSalario(payload.tipo_finiquito)) {
+      observacionAuditoria = 'Recibo de salario guardado; no modifica la baja ni confirma un pago.'
+      mensajeFinal = 'Recibo de salario guardado. No acredita pago hasta la recepción efectiva.'
+    } else if (form.estado === 'EMITIDO' || form.estado === 'ANULADO') {
       const empleadoUpdate = await supabase
         .from('rrhh_empleados')
         .update({
@@ -568,7 +638,7 @@ export default function RrhhFiniquitosPage() {
           <div>
             <h1 className="text-2xl font-bold">Recursos Humanos — Finiquitos</h1>
             <p className="text-sm text-slate-600">
-              Genera el finiquito laboral, actualiza el estado del empleado y permite imprimirlo como PDF.
+              Genera el finiquito laboral, actualiza el estado del empleado y permite descargarlo directamente como PDF.
             </p>
           </div>
         </div>
@@ -778,12 +848,12 @@ export default function RrhhFiniquitosPage() {
               onClick={() => imprimirFormulario()}
               className="px-4 py-2 rounded bg-blue-600 text-white hover:bg-blue-700"
             >
-              Imprimir PDF
+              Descargar PDF
             </button>
           </div>
 
           <p className="text-xs text-slate-600 mt-3">
-            Al guardar un finiquito emitido, el empleado pasa a estado BAJA con la fecha de salida indicada. Si el finiquito se guarda como anulado, el empleado se reactiva.
+            Al guardar un finiquito emitido, el empleado pasa a estado BAJA. Un recibo de salario por renuncia o despido es independiente de la baja, no liquida prestaciones y no confirma por sí solo un pago.
           </p>
         </section>
 
