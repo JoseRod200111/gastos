@@ -6,13 +6,6 @@ import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { supabase } from '@/lib/supabaseClient'
 
-type Empleado = {
-  id: number
-  codigo: string
-  nombre_completo: string
-  estado: string
-}
-
 type Periodo = {
   id: number
   anio: number
@@ -21,54 +14,6 @@ type Periodo = {
   fecha_inicio: string
   fecha_fin: string
   estado: string
-}
-
-type Prestamo = {
-  id: number
-  empleado_id: number
-  fecha: string
-  monto_total: number
-  numero_cuotas: number
-  observaciones: string | null
-  estado: 'ACTIVO' | 'PAGADO' | 'ANULADO'
-  user_id: string | null
-  created_at: string
-}
-
-type Cuota = {
-  id: number
-  prestamo_id: number
-  numero_cuota: number
-  periodo_id: number | null
-  monto: number
-  estado: 'PENDIENTE' | 'APLICADA' | 'ANULADA'
-  created_at: string
-}
-
-type PlanillaEmpleado = {
-  id: number
-  periodo_id: number
-  empleado_id: number
-  estado: string
-  fecha_pago: string | null
-  observaciones: string | null
-  user_id: string | null
-  created_at: string
-  updated_at: string
-  editado_por: string | null
-  editado_en: string | null
-}
-
-type PlanillaDetalle = {
-  id: number
-  planilla_empleado_id: number
-  tipo: string
-  concepto: string
-  monto: number
-  referencia_tabla: string | null
-  referencia_id: number | null
-  observaciones: string | null
-  created_at: string
 }
 
 type AbonoPrestamo = {
@@ -83,14 +28,13 @@ type AbonoPrestamo = {
   estado_prestamo: string
   estado_cuota: string
   abono_fecha: string
-  abono_fecha_iso: string
+  registrado_en: string
+  movimiento_id: number
   monto_abonado: number
   periodo_id: number | null
   periodo_texto: string
   registrado_por: string
   planilla_id: number | null
-  detalle_id: number | null
-  fuente: 'PLANILLA' | 'ESTADO_CUOTA'
   observaciones: string
 }
 
@@ -102,7 +46,7 @@ const toNum = (value: string | number | null | undefined) => {
   return Number.isFinite(n) ? n : 0
 }
 
-const money = (value: string | number | null | undefined) => `Q${toNum(value).toFixed(2)}`
+const money = (value: string | number | null | undefined) => `Q${toNum(value).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`
 
 function todayISO() {
   const d = new Date()
@@ -140,17 +84,6 @@ function formatDateTime(value: string | null | undefined) {
     second: '2-digit',
     hour12: false,
   })
-}
-
-function isoFromAny(value: string | null | undefined) {
-  if (!value) return ''
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value
-  const d = new Date(value)
-  if (Number.isNaN(d.getTime())) return ''
-  const y = d.toLocaleString('en-CA', { timeZone: 'America/Guatemala', year: 'numeric' })
-  const m = d.toLocaleString('en-CA', { timeZone: 'America/Guatemala', month: '2-digit' })
-  const day = d.toLocaleString('en-CA', { timeZone: 'America/Guatemala', day: '2-digit' })
-  return `${y}-${m}-${day}`
 }
 
 function fileStamp() {
@@ -198,50 +131,18 @@ function addPdfFooter(doc: jsPDF) {
   }
 }
 
-async function fetchAll(table: string, select: string, orderColumn?: string, ascending = true) {
-  const rows: Record<string, unknown>[] = []
-  const pageSize = 1000
-
-  for (let from = 0; from < 20000; from += pageSize) {
-    let query: any = supabase.from(table).select(select)
-    if (orderColumn) query = query.order(orderColumn, { ascending })
-    const { data, error } = await query.range(from, from + pageSize - 1)
-
-    if (error) throw new Error(`Error cargando ${table}: ${error.message}`)
-
-    const pageRows = (data || []) as Record<string, unknown>[]
-    rows.push(...pageRows)
-
-    if (pageRows.length < pageSize) break
-  }
-
-  return rows
-}
-
 function periodoLabel(p?: Periodo) {
   if (!p) return 'Sin período'
   return `${p.anio}-${String(p.mes).padStart(2, '0')} Q${p.quincena} (${p.fecha_inicio} a ${p.fecha_fin})`
 }
 
-function userLabel(userId: string | null | undefined, profiles: Map<string, string>, editadoPor?: string | null) {
-  if (editadoPor && editadoPor.trim()) return editadoPor
-  if (userId && profiles.get(userId)) return profiles.get(userId) || userId
-  return userId || 'N/A'
-}
-
-
 export default function ReportePrestamosAbonosPage() {
-  const [empleados, setEmpleados] = useState<Empleado[]>([])
   const [periodos, setPeriodos] = useState<Periodo[]>([])
-  const [prestamos, setPrestamos] = useState<Prestamo[]>([])
-  const [cuotas, setCuotas] = useState<Cuota[]>([])
-  const [planillas, setPlanillas] = useState<PlanillaEmpleado[]>([])
-  const [detalles, setDetalles] = useState<PlanillaDetalle[]>([])
-  const [profiles, setProfiles] = useState<Map<string, string>>(new Map())
+  const [abonos, setAbonos] = useState<AbonoPrestamo[]>([])
+  const [cargado, setCargado] = useState(false)
   const [busqueda, setBusqueda] = useState('')
   const [estadoPrestamoFiltro, setEstadoPrestamoFiltro] = useState('TODOS')
-  const [estadoCuotaFiltro, setEstadoCuotaFiltro] = useState('APLICADA')
-  const [fuenteFiltro, setFuenteFiltro] = useState('TODAS')
+  const [estadoCuotaFiltro, setEstadoCuotaFiltro] = useState('TODOS')
   const [periodoFiltro, setPeriodoFiltro] = useState('')
   const [desdePrestamo, setDesdePrestamo] = useState('')
   const [hastaPrestamo, setHastaPrestamo] = useState('')
@@ -251,117 +152,6 @@ export default function ReportePrestamosAbonosPage() {
   const [loading, setLoading] = useState(false)
   const [generandoPdf, setGenerandoPdf] = useState(false)
 
-  const empleadoMap = useMemo(() => {
-    const map = new Map<number, Empleado>()
-    empleados.forEach((e) => map.set(e.id, e))
-    return map
-  }, [empleados])
-
-  const periodoMap = useMemo(() => {
-    const map = new Map<number, Periodo>()
-    periodos.forEach((p) => map.set(p.id, p))
-    return map
-  }, [periodos])
-
-  const planillaMap = useMemo(() => {
-    const map = new Map<number, PlanillaEmpleado>()
-    planillas.forEach((p) => map.set(p.id, p))
-    return map
-  }, [planillas])
-
-  const prestamoMap = useMemo(() => {
-    const map = new Map<number, Prestamo>()
-    prestamos.forEach((p) => map.set(p.id, p))
-    return map
-  }, [prestamos])
-
-  const cuotaMap = useMemo(() => {
-    const map = new Map<number, Cuota>()
-    cuotas.forEach((c) => map.set(c.id, c))
-    return map
-  }, [cuotas])
-
-  const abonos = useMemo(() => {
-    const rows: AbonoPrestamo[] = []
-
-    detalles
-      .filter((d) => {
-        const ref = String(d.referencia_tabla || '').toLowerCase()
-        const concepto = String(d.concepto || '').toLowerCase()
-        return d.tipo === 'DESCUENTO' && (ref.includes('prestamo') || ref.includes('préstamo') || concepto.includes('prestamo') || concepto.includes('préstamo'))
-      })
-      .forEach((d) => {
-        const cuota = d.referencia_id ? cuotaMap.get(Number(d.referencia_id)) : undefined
-        if (!cuota) return
-        const prestamo = prestamoMap.get(cuota.prestamo_id)
-        if (!prestamo) return
-
-        const emp = empleadoMap.get(prestamo.empleado_id)
-        const planilla = planillaMap.get(d.planilla_empleado_id)
-        const periodo = planilla?.periodo_id ? periodoMap.get(planilla.periodo_id) : cuota.periodo_id ? periodoMap.get(cuota.periodo_id) : undefined
-
-        rows.push({
-          prestamo_id: prestamo.id,
-          cuota_id: cuota.id,
-          numero_cuota: cuota.numero_cuota,
-          empleado_id: prestamo.empleado_id,
-          empleado_codigo: emp?.codigo || String(prestamo.empleado_id),
-          empleado_nombre: emp?.nombre_completo || 'Empleado no encontrado',
-          fecha_prestamo: prestamo.fecha,
-          monto_prestamo: toNum(prestamo.monto_total),
-          estado_prestamo: prestamo.estado,
-          estado_cuota: cuota.estado,
-          abono_fecha: d.created_at,
-          abono_fecha_iso: isoFromAny(d.created_at),
-          monto_abonado: toNum(d.monto),
-          periodo_id: periodo?.id || null,
-          periodo_texto: periodoLabel(periodo),
-          registrado_por: userLabel(planilla?.user_id || null, profiles, planilla?.editado_por),
-          planilla_id: planilla?.id || null,
-          detalle_id: d.id,
-          fuente: 'PLANILLA',
-          observaciones: d.observaciones || planilla?.observaciones || prestamo.observaciones || '',
-        })
-      })
-
-    const cuotasConDetalle = new Set(rows.map((r) => r.cuota_id))
-
-    cuotas
-      .filter((c) => c.estado === 'APLICADA' && !cuotasConDetalle.has(c.id))
-      .forEach((c) => {
-        const prestamo = prestamoMap.get(c.prestamo_id)
-        if (!prestamo) return
-        const emp = empleadoMap.get(prestamo.empleado_id)
-        const periodo = c.periodo_id ? periodoMap.get(c.periodo_id) : undefined
-        const fecha = periodo?.fecha_fin || c.created_at
-
-        rows.push({
-          prestamo_id: prestamo.id,
-          cuota_id: c.id,
-          numero_cuota: c.numero_cuota,
-          empleado_id: prestamo.empleado_id,
-          empleado_codigo: emp?.codigo || String(prestamo.empleado_id),
-          empleado_nombre: emp?.nombre_completo || 'Empleado no encontrado',
-          fecha_prestamo: prestamo.fecha,
-          monto_prestamo: toNum(prestamo.monto_total),
-          estado_prestamo: prestamo.estado,
-          estado_cuota: c.estado,
-          abono_fecha: fecha,
-          abono_fecha_iso: isoFromAny(fecha),
-          monto_abonado: toNum(c.monto),
-          periodo_id: c.periodo_id,
-          periodo_texto: periodoLabel(periodo),
-          registrado_por: userLabel(prestamo.user_id, profiles),
-          planilla_id: null,
-          detalle_id: null,
-          fuente: 'ESTADO_CUOTA',
-          observaciones: prestamo.observaciones || 'Cuota aplicada sin detalle de planilla vinculado.',
-        })
-      })
-
-    return rows.sort((a, b) => String(b.abono_fecha).localeCompare(String(a.abono_fecha)))
-  }, [cuotas, detalles, empleadoMap, periodoMap, planillaMap, prestamoMap, cuotaMap, profiles])
-
   const abonosFiltrados = useMemo(() => {
     const q = busqueda.trim().toLowerCase()
 
@@ -370,15 +160,14 @@ export default function ReportePrestamosAbonosPage() {
       if (q && !texto.includes(q)) return false
       if (estadoPrestamoFiltro !== 'TODOS' && a.estado_prestamo !== estadoPrestamoFiltro) return false
       if (estadoCuotaFiltro !== 'TODOS' && a.estado_cuota !== estadoCuotaFiltro) return false
-      if (fuenteFiltro !== 'TODAS' && a.fuente !== fuenteFiltro) return false
       if (periodoFiltro && String(a.periodo_id || '') !== periodoFiltro) return false
       if (desdePrestamo && a.fecha_prestamo < desdePrestamo) return false
       if (hastaPrestamo && a.fecha_prestamo > hastaPrestamo) return false
-      if (desdeAbono && a.abono_fecha_iso < desdeAbono) return false
-      if (hastaAbono && a.abono_fecha_iso > hastaAbono) return false
+      if (desdeAbono && a.abono_fecha < desdeAbono) return false
+      if (hastaAbono && a.abono_fecha > hastaAbono) return false
       return true
     })
-  }, [abonos, busqueda, estadoPrestamoFiltro, estadoCuotaFiltro, fuenteFiltro, periodoFiltro, desdePrestamo, hastaPrestamo, desdeAbono, hastaAbono])
+  }, [abonos, busqueda, estadoPrestamoFiltro, estadoCuotaFiltro, periodoFiltro, desdePrestamo, hastaPrestamo, desdeAbono, hastaAbono])
 
   const resumen = useMemo(() => {
     const empleadosUnicos = new Set(abonosFiltrados.map((a) => a.empleado_id))
@@ -395,35 +184,25 @@ export default function ReportePrestamosAbonosPage() {
 
   const cargarDatos = async () => {
     setLoading(true)
+    setCargado(false)
     setMensaje('')
-
+    setAbonos([])
     try {
-      const [empRows, periodoRows, prestamoRows, cuotaRows, planillaRows, detalleRows] = await Promise.all([
-        fetchAll('rrhh_empleados', 'id,codigo,nombre_completo,estado', 'nombre_completo', true),
-        fetchAll('rrhh_periodos_planilla', 'id,anio,mes,quincena,fecha_inicio,fecha_fin,estado', 'fecha_inicio', false),
-        fetchAll('rrhh_prestamos', 'id,empleado_id,fecha,monto_total,numero_cuotas,observaciones,estado,user_id,created_at', 'fecha', false),
-        fetchAll('rrhh_prestamo_cuotas', 'id,prestamo_id,numero_cuota,periodo_id,monto,estado,created_at', 'id', false),
-        fetchAll('rrhh_planilla_empleado', 'id,periodo_id,empleado_id,estado,fecha_pago,observaciones,user_id,created_at,updated_at,editado_por,editado_en', 'created_at', false),
-        fetchAll('rrhh_planilla_detalle', 'id,planilla_empleado_id,tipo,concepto,monto,referencia_tabla,referencia_id,observaciones,created_at', 'created_at', false),
-      ])
-
-      setEmpleados(empRows as Empleado[])
-      setPeriodos(periodoRows as Periodo[])
-      setPrestamos(prestamoRows as Prestamo[])
-      setCuotas(cuotaRows as Cuota[])
-      setPlanillas(planillaRows as PlanillaEmpleado[])
-      setDetalles(detalleRows as PlanillaDetalle[])
-
-      const { data: profileData, error: profileError } = await supabase.from('profiles').select('id,email')
-      if (!profileError) {
-        const map = new Map<string, string>()
-        ;((profileData || []) as { id: string; email: string | null }[]).forEach((p) => {
-          if (p.email) map.set(p.id, p.email)
-        })
-        setProfiles(map)
+      const rows: AbonoPrestamo[] = []
+      for (let from = 0; ; from += 500) {
+        const {data, error} = await supabase.rpc('rrhh_reporte_abonos_prestamos')
+          .order('movimiento_id', {ascending: false}).range(from, from + 499)
+        if (error) throw new Error(error.message)
+        rows.push(...((data || []) as AbonoPrestamo[]))
+        if ((data || []).length < 500) break
       }
+      const {data: pers, error: perError} = await supabase.from('rrhh_periodos_planilla')
+        .select('id,anio,mes,quincena,fecha_inicio,fecha_fin,estado').order('fecha_inicio', {ascending:false})
+      if (perError) throw new Error(perError.message)
+      setPeriodos((pers || []) as Periodo[])
+      setAbonos(rows.sort((a,b) => b.abono_fecha.localeCompare(a.abono_fecha) || b.movimiento_id-a.movimiento_id))
+      setCargado(true)
     } catch (err) {
-      console.error(err)
       setMensaje(err instanceof Error ? err.message : 'Error cargando reporte.')
     } finally {
       setLoading(false)
@@ -436,16 +215,13 @@ export default function ReportePrestamosAbonosPage() {
   }, [])
 
   const generarPDF = async () => {
-    if (abonosFiltrados.length === 0) {
-      setMensaje('No hay abonos para generar PDF con los filtros actuales.')
-      return
-    }
+    if (!cargado || loading) return
 
     setGenerandoPdf(true)
     setMensaje('')
 
     try {
-      const doc = new jsPDF('p', 'mm', 'letter')
+      const doc = new jsPDF('l', 'mm', 'letter')
       const logo = await getImageDataUrl(RRHH_LOGO_URL)
       const pageWidth = doc.internal.pageSize.getWidth()
 
@@ -464,40 +240,46 @@ export default function ReportePrestamosAbonosPage() {
         startY: 54,
         head: [['Resumen', 'Valor']],
         body: [
+          ['Búsqueda', busqueda || 'Todas'],
+          ['Estado de préstamo / cuota', `${estadoPrestamoFiltro} / ${estadoCuotaFiltro}`],
+          ['Período de pago', periodoFiltro ? periodoLabel(periodos.find(p => String(p.id) === periodoFiltro)) : 'Todos'],
+          ['Fecha de préstamo', `${desdePrestamo || 'Sin inicio'} a ${hastaPrestamo || 'Sin fin'}`],
           ['Movimientos', String(resumen.movimientos)],
           ['Empleados', String(resumen.empleados)],
           ['Préstamos incluidos', String(resumen.prestamos)],
-          ['Total abonado/aplicado', money(resumen.abonado)],
+          ['Total abonado', money(resumen.abonado)],
         ],
         styles: { fontSize: 8 },
-        headStyles: { fillColor: [126, 34, 206] },
+        headStyles: { fillColor: [30, 41, 59] },
+        rowPageBreak: 'avoid',
       })
 
       const finalY = (doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || 75
 
       autoTable(doc, {
         startY: finalY + 8,
-        head: [['Fecha/hora abono', 'Empleado', 'Préstamo', 'Cuota', 'Monto abono', 'Período', 'Registró', 'Fuente']],
+        head: [['Fecha de pago', 'Empleado', 'Préstamo', 'Cuota', 'Monto abono', 'Período', 'Registró', 'Ficha']],
         body: abonosFiltrados.map((a) => [
-          formatDateTime(a.abono_fecha),
+          formatDate(a.abono_fecha),
           `${a.empleado_codigo} - ${a.empleado_nombre}`,
           `#${a.prestamo_id}`,
           `${a.numero_cuota}`,
           money(a.monto_abonado),
           a.periodo_texto,
-          a.registrado_por,
-          a.fuente === 'PLANILLA' ? `Planilla ${a.planilla_id || ''}` : 'Cuota aplicada',
+          `${a.registrado_por}\n${formatDateTime(a.registrado_en)}`,
+          `Ficha #${a.planilla_id}`,
         ]),
         styles: { fontSize: 7, cellPadding: 1.5 },
-        headStyles: { fillColor: [126, 34, 206] },
+        headStyles: { fillColor: [30, 41, 59] },
+        rowPageBreak: 'avoid',
         columnStyles: {
           0: { cellWidth: 25 },
-          1: { cellWidth: 38 },
+          1: { cellWidth: 55 },
           2: { cellWidth: 18 },
           3: { cellWidth: 14 },
           4: { halign: 'right', cellWidth: 20 },
           5: { cellWidth: 34 },
-          6: { cellWidth: 30 },
+          6: { cellWidth: 42 },
           7: { cellWidth: 22 },
         },
       })
@@ -520,7 +302,7 @@ export default function ReportePrestamosAbonosPage() {
 
       <h1 className="text-2xl font-bold mb-1">Abonos de préstamos</h1>
       <p className="text-sm text-gray-600 mb-4">
-        Reporte detallado de cada cuota aplicada/descontada, con fecha, hora, monto, usuario y período.
+        Movimientos de cobro registrados en planillas pagadas, incluidos los abonos parciales.
       </p>
 
       <div className="flex gap-2 mb-4">
@@ -529,7 +311,7 @@ export default function ReportePrestamosAbonosPage() {
         <button type="button" onClick={cargarDatos} className="bg-blue-600 hover:bg-blue-700 text-white px-3 py-2 rounded text-sm" disabled={loading}>
           {loading ? 'Cargando...' : 'Recargar'}
         </button>
-        <button type="button" onClick={generarPDF} className="bg-green-600 hover:bg-green-700 text-white px-3 py-2 rounded text-sm" disabled={generandoPdf || loading}>
+        <button type="button" onClick={generarPDF} className="bg-green-600 hover:bg-green-700 text-white px-3 py-2 rounded text-sm" disabled={generandoPdf || loading || !cargado}>
           {generandoPdf ? 'Generando...' : 'Reporte PDF'}
         </button>
       </div>
@@ -561,15 +343,6 @@ export default function ReportePrestamosAbonosPage() {
               <option value="PENDIENTE">Pendiente</option>
               <option value="APLICADA">Aplicada</option>
               <option value="ANULADA">Anulada</option>
-            </select>
-          </label>
-
-          <label className="text-sm">
-            Fuente
-            <select value={fuenteFiltro} onChange={(e) => setFuenteFiltro(e.target.value)} className="mt-1 border rounded px-3 py-2 w-full">
-              <option value="TODAS">Todas</option>
-              <option value="PLANILLA">Detalle de planilla</option>
-              <option value="ESTADO_CUOTA">Cuota aplicada sin detalle</option>
             </select>
           </label>
 
@@ -610,8 +383,7 @@ export default function ReportePrestamosAbonosPage() {
             onClick={() => {
               setBusqueda('')
               setEstadoPrestamoFiltro('TODOS')
-              setEstadoCuotaFiltro('APLICADA')
-              setFuenteFiltro('TODAS')
+              setEstadoCuotaFiltro('TODOS')
               setPeriodoFiltro('')
               setDesdePrestamo('')
               setHastaPrestamo('')
@@ -628,19 +400,19 @@ export default function ReportePrestamosAbonosPage() {
       <section className="grid gap-3 md:grid-cols-4 mb-4">
         <div className="border rounded p-3 bg-white">
           <div className="text-xs text-gray-500">Movimientos</div>
-          <div className="text-xl font-bold">{resumen.movimientos}</div>
+          <div className="text-xl font-bold">{cargado ? resumen.movimientos : '—'}</div>
         </div>
         <div className="border rounded p-3 bg-white">
           <div className="text-xs text-gray-500">Empleados</div>
-          <div className="text-xl font-bold">{resumen.empleados}</div>
+          <div className="text-xl font-bold">{cargado ? resumen.empleados : '—'}</div>
         </div>
         <div className="border rounded p-3 bg-white">
           <div className="text-xs text-gray-500">Préstamos</div>
-          <div className="text-xl font-bold">{resumen.prestamos}</div>
+          <div className="text-xl font-bold">{cargado ? resumen.prestamos : '—'}</div>
         </div>
         <div className="border rounded p-3 bg-white">
-          <div className="text-xs text-gray-500">Total abonado/aplicado</div>
-          <div className="text-xl font-bold text-green-700">{money(resumen.abonado)}</div>
+          <div className="text-xs text-gray-500">Total abonado</div>
+          <div className="text-xl font-bold text-green-700">{cargado ? money(resumen.abonado) : '—'}</div>
         </div>
       </section>
 
@@ -648,7 +420,7 @@ export default function ReportePrestamosAbonosPage() {
         <table className="w-full text-sm border-collapse">
           <thead className="bg-slate-200">
             <tr>
-              <th className="border px-2 py-2 text-left">Fecha/hora abono</th>
+              <th className="border px-2 py-2 text-left">Fecha de pago</th>
               <th className="border px-2 py-2 text-left">Empleado</th>
               <th className="border px-2 py-2 text-left">Préstamo</th>
               <th className="border px-2 py-2 text-center">Cuota</th>
@@ -661,8 +433,8 @@ export default function ReportePrestamosAbonosPage() {
           </thead>
           <tbody>
             {abonosFiltrados.map((a) => (
-              <tr key={`${a.fuente}-${a.detalle_id || a.cuota_id}`}>
-                <td className="border px-2 py-2">{formatDateTime(a.abono_fecha)}</td>
+              <tr key={a.movimiento_id}>
+                <td className="border px-2 py-2">{formatDate(a.abono_fecha)}</td>
                 <td className="border px-2 py-2">{a.empleado_codigo} - {a.empleado_nombre}</td>
                 <td className="border px-2 py-2">
                   #{a.prestamo_id}
@@ -675,11 +447,11 @@ export default function ReportePrestamosAbonosPage() {
                 <td className="border px-2 py-2 text-right">{money(a.monto_prestamo)}</td>
                 <td className="border px-2 py-2 text-right font-semibold">{money(a.monto_abonado)}</td>
                 <td className="border px-2 py-2">{a.periodo_texto}</td>
-                <td className="border px-2 py-2">{a.registrado_por}</td>
+                <td className="border px-2 py-2">{a.registrado_por}<div className="text-xs text-gray-500">{formatDateTime(a.registrado_en)}</div></td>
                 <td className="border px-2 py-2">
                   {a.observaciones || '—'}
                   <div className="text-xs text-gray-500">
-                    {a.fuente === 'PLANILLA' ? `Planilla ${a.planilla_id} / Detalle ${a.detalle_id}` : 'Cuota aplicada sin detalle de planilla'}
+                    Ficha #{a.planilla_id} / Movimiento #{a.movimiento_id}
                   </div>
                 </td>
               </tr>
@@ -688,7 +460,7 @@ export default function ReportePrestamosAbonosPage() {
             {abonosFiltrados.length === 0 && (
               <tr>
                 <td colSpan={9} className="border px-3 py-6 text-center text-gray-500">
-                  No hay abonos de préstamos con los filtros seleccionados.
+                  {loading ? 'Cargando abonos…' : !cargado ? 'No se pudo verificar la información.' : 'No hay abonos registrados con los filtros seleccionados.'}
                 </td>
               </tr>
             )}
