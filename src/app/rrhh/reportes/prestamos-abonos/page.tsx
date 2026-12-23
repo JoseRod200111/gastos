@@ -367,13 +367,13 @@ export default function ReportePrestamosAbonosPage() {
           </label>
 
           <label className="text-sm">
-            Abono hasta
-            <input type="date" value={hastaAbono} onChange={(e) => setHastaAbono(e.target.value)} className="mt-1 border rounded px-3 py-2 w-full" />
+            Abono desde
+            <input type="date" value={desdeAbono} onChange={(e) => setDesdeAbono(e.target.value)} className="mt-1 border rounded px-3 py-2 w-full" />
           </label>
 
           <label className="text-sm">
-            Abono desde
-            <input type="date" value={desdeAbono} onChange={(e) => setDesdeAbono(e.target.value)} className="mt-1 border rounded px-3 py-2 w-full" />
+            Abono hasta
+            <input type="date" value={hastaAbono} onChange={(e) => setHastaAbono(e.target.value)} className="mt-1 border rounded px-3 py-2 w-full" />
           </label>
         </div>
 
