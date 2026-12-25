@@ -102,15 +102,6 @@ const money = (value: string | number | null | undefined) => {
   })}`
 }
 
-const escapeHtml = (value: string | number | null | undefined) => {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;')
-}
-
 const meses = [
   'ENERO',
   'FEBRERO',
@@ -235,93 +226,168 @@ const fechaLegal = (lugar: string, fecha: string) => {
 
 const esReciboSalario = (tipo: string) => ['RECIBO DE SALARIO POR DESPIDO', 'RECIBO DE SALARIO POR RENUNCIA', 'RECIBO DE SALARIO'].includes(tipo.trim().toUpperCase())
 
-const buildFiniquitoHtml = (form: FormState) => {
-  const montoLetras = form.monto_letras.trim() || quetzalesALetras(form.monto_total)
-  const dpi = form.dpi.trim() || 'SIN DPI REGISTRADO'
+// Plantilla local: no ventanas emergentes, servicios externos ni observaciones internas.
+type TramoPDF = { texto: string; negrita: boolean }
+type BloquePDF = { tramos: TramoPDF[]; tam: number; centrado?: boolean; sangria?: number; espacio: number }
+const normal = (texto: string): TramoPDF => ({ texto, negrita: false })
+const fuerte = (texto: string): TramoPDF => ({ texto, negrita: true })
+
+const bloquesFiniquito = (form: FormState): BloquePDF[] => {
   const parcial = esReciboSalario(form.tipo_finiquito)
-  const titulo = parcial ? `Recibo de salario por ${form.motivo_baja}` : `Finiquito laboral por ${form.tipo_finiquito}`
+  const tipo = form.tipo_finiquito.trim().toUpperCase()
+  const motivo = form.motivo_baja.trim().toUpperCase()
+  const dpi = form.dpi.trim() || 'SIN DPI REGISTRADO'
+  const bloques: BloquePDF[] = []
+  const p = (...tramos: TramoPDF[]) => bloques.push({ tramos, tam: 10.3, espacio: 7 })
+  const centro = (texto: string, tam: number, espacio: number) => bloques.push({ tramos: [fuerte(texto)], tam, centrado: true, espacio })
+  const viñeta = (texto: string) => bloques.push({ tramos: [normal('•  ' + texto)], tam: 10.3, sangria: 13, espacio: 2.5 })
+  centro(parcial ? `RECIBO DE SALARIO POR ${motivo}` : `FINIQUITO LABORAL POR ${tipo}`, 14, 11)
+  centro(fechaLegal(form.lugar, form.fecha_documento), 11, 11)
+  centro(parcial ? 'CONSTANCIA DE PAGO A CUENTA DE SALARIO' : `FINIQUITO LABORAL, ${tipo} Y RECIBO DE PAGO TOTAL`, 11.5, 12)
+  p(normal('Yo, '), fuerte(form.nombre_empleado), normal(`, ${form.descripcion_personal}, me identifico con Documento Personal de Identificación -DPI- número `), fuerte(dpi), normal(', por medio del presente documento '), fuerte('HAGO CONSTAR:'))
+  p(fuerte('PRIMERO: '), normal('Que ingresé a laborar para la entidad mercantil '), fuerte(form.empresa_nombre), normal(', el día '), fuerte(fechaLarga(form.fecha_ingreso)), normal(', finalizando la relación laboral el día '), fuerte(fechaLarga(form.fecha_salida)), normal(', por '), fuerte(parcial ? motivo : form.motivo_baja), normal(parcial ? '.' : ', libre y espontánea, sin que haya mediado despido, presión, amenaza, engaño o coacción alguna por parte del patrono.'))
+  p(fuerte('SEGUNDO: '), normal(parcial ? `Que al recibir efectivamente el pago en ${form.forma_pago}, firmo como constancia de haber recibido la cantidad de:` : `Que he recibido a mi entera y completa satisfacción, en ${form.forma_pago}, la cantidad total de:`))
+  centro(money(form.monto_total), 16, 4)
+  centro(`(${form.monto_letras.trim() || quetzalesALetras(form.monto_total)})`.toUpperCase(), 11, 10)
+  if (parcial) {
+    p(fuerte('TERCERO: '), normal('El importe indicado corresponde exclusivamente a un '), fuerte('PAGO A CUENTA DE SALARIO POR DÍAS TRABAJADOS'), normal('.'))
+    p(fuerte('CUARTO: '), normal('La presente constancia acredita únicamente el monto efectivamente entregado. No certifica el pago de otros conceptos laborales.'))
+    p(fuerte('QUINTO: '), normal('Este recibo no constituye finiquito total ni renuncia de derechos por prestaciones, diferencias salariales u otros conceptos que correspondan.'))
+    p(fuerte('SEXTO: '), normal('Firmo el presente documento como constancia de recepción del importe indicado, en el lugar y fecha consignados.'))
+    p(normal('Fecha efectiva de recepción: __________________________'))
+  } else {
+    // Texto íntegro de la plantilla original de finiquito por renuncia.
+    p(fuerte('TERCERO: '), normal('Declaro expresamente que el monto recibido corresponde al '), fuerte('PAGO TOTAL, DEFINITIVO Y SIN RESERVA ALGUNA'), normal(' de todos los derechos derivados de la relación laboral, incluyendo pero no limitándose a:'))
+    for (const concepto of [
+      'Salarios ordinarios y extraordinarios devengados',
+      'Vacaciones vencidas y/o proporcionales',
+      'Aguinaldo proporcional',
+      'Bono 14 proporcional',
+      'Bonificaciones, comisiones, horas extras, si existieran',
+      'Cualquier otra prestación laboral, legal o contractual',
+      'Cualquier ajuste pendiente ante IGSS, SAT o Ministerio de Trabajo',
+    ]) viñeta(concepto)
+    p(fuerte('CUARTO: '), normal('Manifiesto que '), fuerte('NO EXISTE'), normal(' saldo pendiente alguno a mi favor, por lo que declaro totalmente solvente a '), fuerte(form.empresa_nombre), normal('.'))
+    p(fuerte('QUINTO: '), normal('En virtud de lo anterior, '), fuerte('RENUNCIO DE FORMA EXPRESA, VOLUNTARIA, DEFINITIVA E IRREVOCABLE'), normal(' a iniciar, promover o continuar cualquier tipo de acción, reclamo o demanda, de carácter administrativo, judicial o extrajudicial, en contra de '), fuerte(form.empresa_nombre), normal(', sus representantes legales, accionistas, administradores o empleados, ante el Ministerio de Trabajo, IGSS, juzgados laborales o cualquier otra autoridad, por hechos presentes o futuros, conocidos o desconocidos, derivados directa o indirectamente de la relación laboral.'))
+    p(fuerte('SEXTO: '), normal('Declaro bajo juramento que firmo el presente documento en pleno uso de mis facultades mentales, libre de error, dolo, violencia o intimidación, comprendiendo plenamente su contenido y alcance legal.'))
+    p(normal('Para los efectos legales correspondientes, firmo el presente '), fuerte(`FINIQUITO LABORAL POR ${form.tipo_finiquito} Y RECIBO DE PAGO TOTAL`), normal(', en el lugar y fecha indicados.'))
+  }
+  return bloques
+}
 
-  return `
-<!doctype html>
-<html>
-<head>
-<meta charset="utf-8" />
-<title>Finiquito ${escapeHtml(form.nombre_empleado)}</title>
-<style>
-  @page { size: letter; margin: 1.55cm 1.75cm; }
-  * { box-sizing: border-box; }
-  body { font-family: Arial, Helvetica, sans-serif; color: #111827; font-size: 12.5px; line-height: 1.42; }
-  .doc { max-width: 760px; margin: 0 auto; }
-  h1 { text-align: center; font-size: 16px; margin: 0 0 12px 0; text-transform: uppercase; }
-  h2 { text-align: center; font-size: 14px; margin: 0 0 12px 0; text-transform: uppercase; }
-  .fecha { text-align: center; font-weight: 700; margin-bottom: 14px; text-transform: uppercase; }
-  p { margin: 0 0 10px 0; text-align: justify; }
-  .monto { text-align: center; font-size: 18px; font-weight: 700; margin: 12px 0 2px; }
-  .letras { text-align: center; font-weight: 700; margin-bottom: 12px; text-transform: uppercase; }
-  ul { margin: 4px 0 10px 28px; padding: 0; }
-  li { margin-bottom: 3px; }
-  .firma { margin-top: 55px; text-align: center; }
-  .linea { width: 330px; border-top: 1px solid #111; margin: 0 auto 8px; }
-  .meta { margin-top: 6px; }
-  .no-print { margin-bottom: 16px; text-align: right; }
-  .no-print button { padding: 8px 12px; border: 0; border-radius: 4px; color: white; background: #1d4ed8; cursor: pointer; }
-  @media print { .no-print { display: none; } body { print-color-adjust: exact; } }
-</style>
-</head>
-<body>
-<div class="doc">
-  <div class="no-print"><button onclick="window.print()">Imprimir / Guardar PDF</button></div>
-  <h1>${escapeHtml(titulo)}</h1>
-  <div class="fecha">${escapeHtml(fechaLegal(form.lugar, form.fecha_documento))}</div>
-  ${parcial ? `
-  <h2>Pago a cuenta de salario por días trabajados</h2>
-  <p>Yo, <strong>${escapeHtml(form.nombre_empleado)}</strong>, identificado(a) con DPI número <strong>${escapeHtml(dpi)}</strong>, hago constar mediante mi firma y únicamente al recibir el dinero, que recibí de <strong>${escapeHtml(form.empresa_nombre)}</strong>, en ${escapeHtml(form.forma_pago)}, la cantidad de:</p>
-  <div class="monto">${escapeHtml(money(form.monto_total))}</div>
-  <div class="letras">(${escapeHtml(montoLetras)})</div>
-  <p>El importe corresponde a un pago a cuenta de salario por días trabajados. La relación laboral inició el ${escapeHtml(fechaLarga(form.fecha_ingreso))} y terminó el ${escapeHtml(fechaLarga(form.fecha_salida))}, por ${escapeHtml(form.motivo_baja)}.</p>
-  ${form.observaciones.trim() ? `<p><strong>Detalle:</strong> ${escapeHtml(form.observaciones)}</p>` : ''}
-  <p>Este recibo acredita exclusivamente la cantidad efectivamente entregada y no constituye un finiquito total, renuncia de derechos ni declaración de solvencia por prestaciones, diferencias salariales u otros conceptos que correspondan.</p>
-  <p>Fecha efectiva de recepción: __________________________</p>
-  ` : `
-  <h2>Finiquito laboral, ${escapeHtml(form.tipo_finiquito)} y recibo de pago total</h2>
-
-  <p>Yo, <strong>${escapeHtml(form.nombre_empleado)}</strong>, ${escapeHtml(form.descripcion_personal)}, me identifico con Documento Personal de Identificación -DPI- número <strong>${escapeHtml(dpi)}</strong>, por medio del presente documento <strong>HAGO CONSTAR:</strong></p>
-
-  <p><strong>PRIMERO:</strong> Que ingresé a laborar para la entidad mercantil <strong>${escapeHtml(form.empresa_nombre)}</strong>, el día <strong>${escapeHtml(fechaLarga(form.fecha_ingreso))}</strong>, finalizando la relación laboral el día <strong>${escapeHtml(fechaLarga(form.fecha_salida))}</strong>, por <strong>${escapeHtml(form.motivo_baja)}</strong>, libre y espontánea, sin que haya mediado despido, presión, amenaza, engaño o coacción alguna por parte del patrono.</p>
-
-  <p><strong>SEGUNDO:</strong> Que he recibido a mi entera y completa satisfacción, en ${escapeHtml(form.forma_pago)}, la cantidad total de:</p>
-  <div class="monto">${escapeHtml(money(form.monto_total))}</div>
-  <div class="letras">(${escapeHtml(montoLetras)})</div>
-
-  <p><strong>TERCERO:</strong> Declaro expresamente que el monto recibido corresponde al <strong>PAGO TOTAL, DEFINITIVO Y SIN RESERVA ALGUNA</strong> de todos los derechos derivados de la relación laboral, incluyendo pero no limitándose a:</p>
-  <ul>
-    <li>Salarios ordinarios y extraordinarios devengados</li>
-    <li>Vacaciones vencidas y/o proporcionales</li>
-    <li>Aguinaldo proporcional</li>
-    <li>Bono 14 proporcional</li>
-    <li>Bonificaciones, comisiones, horas extras, si existieran</li>
-    <li>Cualquier otra prestación laboral, legal o contractual</li>
-    <li>Cualquier ajuste pendiente ante IGSS, SAT o Ministerio de Trabajo</li>
-  </ul>
-
-  <p><strong>CUARTO:</strong> Manifiesto que <strong>NO EXISTE</strong> saldo pendiente alguno a mi favor, por lo que declaro totalmente solvente a <strong>${escapeHtml(form.empresa_nombre)}</strong>.</p>
-
-  <p><strong>QUINTO:</strong> En virtud de lo anterior, <strong>RENUNCIO DE FORMA EXPRESA, VOLUNTARIA, DEFINITIVA E IRREVOCABLE</strong> a iniciar, promover o continuar cualquier tipo de acción, reclamo o demanda, de carácter administrativo, judicial o extrajudicial, en contra de <strong>${escapeHtml(form.empresa_nombre)}</strong>, sus representantes legales, accionistas, administradores o empleados, ante el Ministerio de Trabajo, IGSS, juzgados laborales o cualquier otra autoridad, por hechos presentes o futuros, conocidos o desconocidos, derivados directa o indirectamente de la relación laboral.</p>
-
-  <p><strong>SEXTO:</strong> Declaro bajo juramento que firmo el presente documento en pleno uso de mis facultades mentales, libre de error, dolo, violencia o intimidación, comprendiendo plenamente su contenido y alcance legal.</p>
-
-  <p>Para los efectos legales correspondientes, firmo el presente <strong>FINIQUITO LABORAL POR ${escapeHtml(form.tipo_finiquito)} Y RECIBO DE PAGO TOTAL</strong>, en el lugar y fecha indicados.</p>
-
-  `}
-  <div class="firma">
-    <div class="linea"></div>
-    <div><strong>${escapeHtml(form.nombre_empleado)}</strong></div>
-    <div class="meta">DPI No. ${escapeHtml(dpi)}</div>
-    <div class="meta">Huella dactilar:</div>
-  </div>
-</div>
-</body>
-</html>`
+const buildFiniquitoPdf = (form: FormState) => {
+  const doc = new jsPDF({ unit: 'pt', format: 'letter', compress: true })
+  const ancho = doc.internal.pageSize.getWidth()
+  const alto = doc.internal.pageSize.getHeight()
+  const margen = 56, superior = 64, inferior = 52, reservaFirma = 116
+  const bloques = bloquesFiniquito(form)
+  type Palabra = { partes: TramoPDF[]; ancho: number }
+  type Linea = { palabras: Palabra[]; ancho: number }
+  const fuente = (tam: number, negrita: boolean) => {
+    doc.setFont('helvetica', negrita ? 'bold' : 'normal')
+    doc.setFontSize(tam)
+  }
+  const medir = (texto: string, tam: number, negrita: boolean) => {
+    fuente(tam, negrita)
+    return doc.getTextWidth(texto)
+  }
+  const envolver = (bloque: BloquePDF, tam: number, max: number): Linea[] => {
+    const palabras: Palabra[] = []
+    let palabra: Palabra = { partes: [], ancho: 0 }
+    const cerrar = () => {
+      if (palabra.partes.length) palabras.push(palabra)
+      palabra = { partes: [], ancho: 0 }
+    }
+    for (const tramo of bloque.tramos) {
+      for (const token of tramo.texto.match(/\s+|\S+/g) || []) {
+        if (/^\s+$/.test(token)) cerrar()
+        else {
+          // No se recorta texto; los identificadores excepcionalmente largos se parten.
+          if (medir(token, tam, tramo.negrita) > max) {
+            cerrar()
+            let trozo = ''
+            for (const c of token) {
+              if (trozo && medir(trozo + c, tam, tramo.negrita) > max) {
+                palabras.push({ partes: [{ texto: trozo, negrita: tramo.negrita }], ancho: medir(trozo, tam, tramo.negrita) })
+                trozo = ''
+              }
+              trozo += c
+            }
+            palabra = { partes: [{ texto: trozo, negrita: tramo.negrita }], ancho: medir(trozo, tam, tramo.negrita) }
+          } else {
+            palabra.partes.push({ texto: token, negrita: tramo.negrita })
+            palabra.ancho += medir(token, tam, tramo.negrita)
+          }
+        }
+      }
+    }
+    cerrar()
+    const lineas: Linea[] = []
+    let linea: Linea = { palabras: [], ancho: 0 }
+    const espacio = medir(' ', tam, false)
+    for (const w of palabras) {
+      const adicional = w.ancho + (linea.palabras.length ? espacio : 0)
+      if (linea.palabras.length && linea.ancho + adicional > max) {
+        lineas.push(linea)
+        linea = { palabras: [], ancho: 0 }
+      }
+      linea.ancho += w.ancho + (linea.palabras.length ? espacio : 0)
+      linea.palabras.push(w)
+    }
+    if (linea.palabras.length) lineas.push(linea)
+    return lineas
+  }
+  const preparar = (escala: number) => bloques.map(b => {
+    const tam = b.tam * escala
+    const max = ancho - margen * 2 - (b.sangria || 0)
+    const lineas = envolver(b, tam, max)
+    return { b, tam, max, lineas, paso: tam * 1.31, despues: b.espacio * escala }
+  })
+  let preparados = preparar(1)
+  // Mantener una sola hoja en los casos normales, sin sacrificar legibilidad.
+  for (const escala of [0.98, 0.96, 0.94, 0.92]) {
+    const requerido = preparados.reduce((s, b) => s + b.lineas.length * b.paso + b.despues, 0)
+    if (superior + requerido + reservaFirma <= alto - inferior) break
+    preparados = preparar(escala)
+  }
+  let y = superior
+  doc.setTextColor(0, 0, 0)
+  for (const bloque of preparados) {
+    const { b, tam, max, lineas, paso, despues } = bloque
+    for (let i = 0; i < lineas.length; i++) {
+      if (y + paso > alto - inferior) { doc.addPage(); y = superior }
+      const linea = lineas[i]
+      const natural = medir(' ', tam, false)
+      const justifica = !b.centrado && !b.sangria && i < lineas.length - 1 && linea.palabras.length > 1
+      const espacio = justifica ? natural + (max - linea.ancho) / (linea.palabras.length - 1) : natural
+      let x = b.centrado ? (ancho - linea.ancho) / 2 : margen + (b.sangria || 0)
+      for (const w of linea.palabras) {
+        for (const tramo of w.partes) {
+          fuente(tam, tramo.negrita)
+          doc.text(tramo.texto, x, y)
+          x += medir(tramo.texto, tam, tramo.negrita)
+        }
+        x += espacio
+      }
+      y += paso
+    }
+    y += despues
+  }
+  if (y + reservaFirma > alto - inferior) { doc.addPage(); y = superior }
+  y += 36
+  doc.setDrawColor(0, 0, 0)
+  doc.setLineWidth(0.65)
+  doc.line(ancho / 2 - 125, y, ancho / 2 + 125, y)
+  y += 15
+  fuente(10.5, true)
+  const nombres = doc.splitTextToSize(form.nombre_empleado, ancho - 2 * margen) as string[]
+  for (const nombre of nombres) { doc.text(nombre, ancho / 2, y, { align: 'center' }); y += 13 }
+  fuente(10, false)
+  doc.text(`DPI No. ${form.dpi.trim() || 'SIN DPI REGISTRADO'}`, ancho / 2, y, { align: 'center' })
+  y += 15
+  doc.text('Huella dactilar:', ancho / 2, y, { align: 'center' })
+  // El espacio inferior queda deliberadamente libre para la huella real.
+  return doc
 }
 
 export default function RrhhFiniquitosPage() {
@@ -402,7 +468,7 @@ export default function RrhhFiniquitosPage() {
       fecha_ingreso: empleado.fecha_ingreso || '',
       fecha_salida: empleado.fecha_baja || todayISO(),
       motivo_baja: empleado.motivo_baja || 'RENUNCIA VOLUNTARIA',
-      tipo_finiquito: /DESPIDO/i.test(empleado.motivo_baja || '') ? 'RECIBO DE SALARIO POR DESPIDO' : 'RECIBO DE SALARIO POR RENUNCIA',
+      tipo_finiquito: /DESPIDO/i.test(empleado.motivo_baja || '') ? 'RECIBO DE SALARIO POR DESPIDO' : (empleado.motivo_baja || 'RENUNCIA VOLUNTARIA'),
       monto_letras: '',
     })
   }
@@ -475,43 +541,7 @@ export default function RrhhFiniquitosPage() {
       return
     }
     try {
-      const doc = new jsPDF({ unit: 'mm', format: 'letter' })
-      const ancho = doc.internal.pageSize.getWidth()
-      const alto = doc.internal.pageSize.getHeight()
-      const margen = 19
-      let y = 22
-      const escribir = (texto: string, tam = 11, negrita = false, centrado = false) => {
-        doc.setFont('helvetica', negrita ? 'bold' : 'normal')
-        doc.setFontSize(tam)
-        const lineas = doc.splitTextToSize(texto, ancho - 2 * margen) as string[]
-        const paso = tam * 0.48
-        for (const linea of lineas) {
-          if (y + paso > alto - 19) { doc.addPage(); y = 22 }
-          doc.text(linea, centrado ? ancho / 2 : margen, y, { align: centrado ? 'center' : 'left' })
-          y += paso
-        }
-        y += 3
-      }
-      const html = new DOMParser().parseFromString(buildFiniquitoHtml(data), 'text/html')
-      const contenido = html.querySelector('.doc')
-      if (!contenido) throw new Error('No se pudo preparar el documento.')
-      for (const el of Array.from(contenido.children)) {
-        if (el.classList.contains('no-print') || el.classList.contains('firma')) continue
-        if (el.tagName === 'UL') {
-          for (const li of Array.from(el.children)) escribir('- ' + (li.textContent || '').trim())
-        } else {
-          const titulo = ['H1', 'H2'].includes(el.tagName)
-          const centrado = titulo || ['fecha', 'monto', 'letras'].some(c => el.classList.contains(c))
-          escribir((el.textContent || '').replace(/\s+/g, ' ').trim(), titulo ? 13 : el.classList.contains('monto') ? 16 : 11, centrado, centrado)
-        }
-      }
-      if (y + 42 > alto - 19) { doc.addPage(); y = 22 }
-      y += 17
-      doc.line(ancho / 2 - 55, y, ancho / 2 + 55, y)
-      y += 7
-      escribir(data.nombre_empleado, 11, true, true)
-      escribir(`DPI No. ${data.dpi || 'SIN DPI REGISTRADO'}`, 10, false, true)
-      escribir('Firma del trabajador', 10, false, true)
+      const doc = buildFiniquitoPdf(data)
       const nombre = data.nombre_empleado.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9]+/g, '_')
       doc.save(`${esReciboSalario(data.tipo_finiquito) ? 'Recibo_salario' : 'Finiquito'}_${nombre}_${data.fecha_salida}.pdf`)
       setMensaje('PDF generado. La descarga no registra ni confirma un pago.')
@@ -825,7 +855,7 @@ export default function RrhhFiniquitosPage() {
             </label>
 
             <label className="text-sm md:col-span-2">
-              Observaciones internas
+              Observaciones internas (no aparecen en el PDF)
               <textarea
                 value={form.observaciones}
                 onChange={(e) => setForm({ ...form, observaciones: e.target.value })}
@@ -853,7 +883,7 @@ export default function RrhhFiniquitosPage() {
           </div>
 
           <p className="text-xs text-slate-600 mt-3">
-            Al guardar un finiquito emitido, el empleado pasa a estado BAJA. Un recibo de salario por renuncia o despido es independiente de la baja, no liquida prestaciones y no confirma por sí solo un pago.
+            Al guardar un finiquito emitido, el empleado pasa a estado BAJA. Usa RECIBO DE SALARIO POR RENUNCIA o RECIBO DE SALARIO POR DESPIDO si el pago solo cubre salarios. El recibo no liquida prestaciones ni confirma por sí solo un pago.
           </p>
         </section>
 
