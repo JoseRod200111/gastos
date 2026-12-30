@@ -725,9 +725,17 @@ export default function RrhhPlanillaPage() {
     setAnticiposDisponibles(new Map())
 
     try {
-      const { empleadosList, parametrosActuales } = await cargarCatalogos()
+      const { empleadosList: empleadosCatalogo, parametrosActuales } = await cargarCatalogos()
+      const p = await obtenerPeriodoSoloLectura()
+      // Un cierre salarial confirmado excluye exclusivamente el período cubierto.
+      const { data: cierres, error: errorCierres } = p
+        ? await supabase.from('rrhh_cierres_salariales').select('empleado_id').eq('periodo_id', p.id)
+        : { data: [] as { empleado_id: number }[], error: null }
+      if (errorCierres) throw new Error(`No se pudieron consultar los cierres salariales: ${errorCierres.message}`)
+      const empleadosCerrados = new Set((cierres || []).map(c => Number(c.empleado_id)))
+      const empleadosList = empleadosCatalogo.filter(e => !empleadosCerrados.has(Number(e.id)))
 
-      if (empleadosList.length === 0) {
+      if (empleadosList.length === 0 && !p) {
         setFilas([])
         setMensaje(
           'No hay empleados para este período. Revisa sus fechas de ingreso y baja.'
@@ -736,7 +744,6 @@ export default function RrhhPlanillaPage() {
       }
 
       setDocumentosSalida(await consultarDocumentosSalida(empleadosList.map(e => e.id)))
-      const p = await obtenerPeriodoSoloLectura()
       const { data, error } = p
         ? await supabase
             .from('rrhh_planilla_empleado')
@@ -747,6 +754,10 @@ export default function RrhhPlanillaPage() {
 
       if (error) throw new Error(`Error cargando planilla: ${error.message}`)
       const guardadas = (data || []) as PlanillaGuardada[]
+      // No ocultar silenciosamente una ficha previamente registrada que requiera revisión.
+      if (guardadas.some(g => empleadosCerrados.has(Number(g.empleado_id)))) {
+        throw new Error('Existe una ficha guardada para un empleado con cierre salarial. Revisa el registro antes de continuar.')
+      }
 
       if (guardadas.length === 0) {
         await generarFilasIniciales(
