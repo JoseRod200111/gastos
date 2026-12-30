@@ -107,10 +107,11 @@ const toNum = (value: string | number | null | undefined) => {
 const money = (value: string | number | null | undefined) => `Q${toNum(value).toFixed(2)}`
 
 const todayISO = () => {
-  const d = new Date()
-  const month = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${d.getFullYear()}-${month}-${day}`
+  const partes = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Guatemala', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date())
+  const valor = (tipo: string) => partes.find((parte) => parte.type === tipo)?.value || ''
+  return `${valor('year')}-${valor('month')}-${valor('day')}`
 }
 
 export default function RrhhEmpleadosPage() {
@@ -298,27 +299,6 @@ export default function RrhhEmpleadosPage() {
     return ''
   }
 
-  const guardarAuditoria = async (
-    empleadoId: number,
-    accion: string,
-    observaciones: string,
-    detalle: unknown
-  ) => {
-    const { data } = await supabase.auth.getUser()
-    const user = data?.user ?? null
-
-    await supabase.from('rrhh_auditoria').insert({
-      tabla: 'rrhh_empleados',
-      accion,
-      registro_id: String(empleadoId),
-      empleado_id: empleadoId,
-      usuario_id: user?.id ?? null,
-      usuario_email: user?.email ?? null,
-      detalle,
-      observaciones,
-    })
-  }
-
   const guardarEmpleado = async () => {
     if (saving || loading) return
     const errorValidacion = validar()
@@ -369,79 +349,72 @@ export default function RrhhEmpleadosPage() {
     }
   }
 
-  const darDeBaja = async (empleado: Empleado) => {
-    const motivo = window.prompt(`Motivo de baja para ${empleado.nombre_completo}:`, empleado.motivo_baja || '')
-
-    if (motivo === null) return
-
-    const fecha = window.prompt('Fecha de baja en formato YYYY-MM-DD:', todayISO())
-
-    if (fecha === null) return
-
-    const { data: authData } = await supabase.auth.getUser()
-    const userId = authData?.user?.id ?? null
-    const userEmail = authData?.user?.email ?? null
-    const now = new Date().toISOString()
-
-    const { error } = await supabase
-      .from('rrhh_empleados')
-      .update({
-        estado: 'BAJA',
-        fecha_baja: fecha || todayISO(),
-        motivo_baja: motivo.trim() || null,
-        user_id: userId,
-        updated_at: now,
-        editado_por: userEmail,
-        editado_en: now,
-      })
-      .eq('id', empleado.id)
-
-    if (error) {
-      setMensaje(`Error dando de baja: ${error.message}`)
+  const cambiarEstado = async (empleado: Empleado, accion: 'BAJA' | 'REACTIVAR', fecha: string | null, motivo: string) => {
+    if (saving || loading || !datosListos) return
+    if (!empleado.updated_at) {
+      setMensaje('Actualiza la lista antes de cambiar el estado laboral.')
       return
     }
+    setSaving(true)
+    setMensaje('')
+    try {
+      const { data, error } = await supabase.rpc('rrhh_cambiar_estado_empleado_operativo', {
+        p_id: empleado.id,
+        p_revision: empleado.updated_at,
+        p_accion: accion,
+        p_fecha: fecha,
+        p_motivo: motivo,
+      })
+      if (error) throw new Error(error.message)
+      const esperado = accion === 'BAJA' ? 'BAJA' : 'ACTIVO'
+      if (Number(data?.id) !== empleado.id || !data?.revision || data?.estado !== esperado) {
+        setDatosListos(false)
+        setMensaje('No se recibió confirmación del cambio. Actualiza y verifica el estado antes de reintentar.')
+        return
+      }
+      if (form.id === empleado.id) limpiarFormulario()
+      const recargado = await cargarTodo()
+      setMensaje(recargado
+        ? (accion === 'BAJA' ? 'Empleado dado de baja correctamente.' : 'Empleado reactivado correctamente.')
+        : 'Operación confirmada. No se pudo recargar la lista; actualiza los datos.')
+    } catch (error) {
+      setDatosListos(false)
+      setMensaje(`No se pudo confirmar el cambio de estado: ${error instanceof Error ? error.message : String(error)}. Actualiza antes de reintentar.`)
+    } finally {
+      setSaving(false)
+    }
+  }
 
-    await guardarAuditoria(empleado.id, 'BAJA', 'Empleado dado de baja', {
-      fecha_baja: fecha || todayISO(),
-      motivo_baja: motivo.trim() || null,
-    })
-
-    if (form.id === empleado.id) limpiarFormulario()
-    const recargado = await cargarTodo()
-    setMensaje(recargado ? 'Empleado dado de baja correctamente.' : 'Operación realizada. No se pudo recargar la lista; actualiza los datos.')
+  const darDeBaja = async (empleado: Empleado) => {
+    if (saving || loading || !datosListos || empleado.estado !== 'ACTIVO') return
+    const motivo = window.prompt(`Motivo de baja para ${empleado.nombre_completo}:`, '')
+    if (motivo === null) return
+    if (!motivo.trim() || motivo.trim().length > 1000) {
+      setMensaje('Indica un motivo de entre 1 y 1000 caracteres.')
+      return
+    }
+    const fecha = window.prompt('Fecha de baja en formato YYYY-MM-DD:', todayISO())
+    if (fecha === null) return
+    const valor = fecha.trim()
+    const d = new Date(`${valor}T00:00:00Z`)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(valor) || !Number.isFinite(d.getTime()) || d.toISOString().slice(0, 10) !== valor || valor < empleado.fecha_ingreso || valor > todayISO()) {
+      setMensaje('La fecha de baja debe ser válida y estar entre la fecha de ingreso y hoy.')
+      return
+    }
+    if (!window.confirm(`¿Dar de baja a ${empleado.nombre_completo} con fecha ${valor}? Esta acción no confirma pagos ni genera un finiquito.`)) return
+    await cambiarEstado(empleado, 'BAJA', valor, motivo.trim())
   }
 
   const reactivar = async (empleado: Empleado) => {
-    const confirmar = window.confirm(`¿Reactivar a ${empleado.nombre_completo}?`)
-    if (!confirmar) return
-
-    const { data: authData } = await supabase.auth.getUser()
-    const userId = authData?.user?.id ?? null
-    const userEmail = authData?.user?.email ?? null
-    const now = new Date().toISOString()
-
-    const { error } = await supabase
-      .from('rrhh_empleados')
-      .update({
-        estado: 'ACTIVO',
-        fecha_baja: null,
-        motivo_baja: null,
-        user_id: userId,
-        updated_at: now,
-        editado_por: userEmail,
-        editado_en: now,
-      })
-      .eq('id', empleado.id)
-
-    if (error) {
-      setMensaje(`Error reactivando empleado: ${error.message}`)
+    if (saving || loading || !datosListos || empleado.estado !== 'BAJA') return
+    const motivo = window.prompt(`Motivo para corregir la baja de ${empleado.nombre_completo} (no es una nueva contratación):`, '')
+    if (motivo === null) return
+    if (!motivo.trim() || motivo.trim().length > 1000) {
+      setMensaje('Indica un motivo de entre 1 y 1000 caracteres.')
       return
     }
-
-    await guardarAuditoria(empleado.id, 'REACTIVAR', 'Empleado reactivado', {})
-    if (form.id === empleado.id) limpiarFormulario()
-    const recargado = await cargarTodo()
-    setMensaje(recargado ? 'Empleado reactivado correctamente.' : 'Operación realizada. No se pudo recargar la lista; actualiza los datos.')
+    if (!window.confirm(`¿Reactivar a ${empleado.nombre_completo} para corregir una baja equivocada?`)) return
+    await cambiarEstado(empleado, 'REACTIVAR', null, motivo.trim())
   }
 
   return (
