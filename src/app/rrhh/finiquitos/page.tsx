@@ -531,51 +531,72 @@ export default function RrhhFiniquitosPage() {
     setForm((prev) => ({ ...prev, monto_letras: quetzalesALetras(prev.monto_total) }))
   }
 
-  const imprimirFormulario = async (source: Finiquito) => {
-    if (!datosListos || loading || enOperacion.current) return
-    if (source.estado !== 'EMITIDO') {
-      setMensaje('Solo se puede descargar el PDF de un documento emitido y guardado.')
-      return
-    }
-    enOperacion.current = true
-    let data: FormState
-    try {
-      const res = await supabase.from('rrhh_finiquitos').select('*').eq('id', source.id).single()
-      if (res.error || !res.data) throw new Error(res.error?.message || 'Documento no encontrado')
-      const actual = res.data as Finiquito
-      if (actual.estado !== 'EMITIDO' || actual.updated_at !== source.updated_at) {
-        setDatosListos(false)
-        setMensaje('El documento cambió. Actualiza los registros antes de descargar.')
-        return
-      }
-      data = formularioDesdeDocumento(actual)
-    } catch (err) {
-      setMensaje(`No se pudo verificar el documento guardado: ${err instanceof Error ? err.message : String(err)}`)
-      return
-    } finally {
-      enOperacion.current = false
-    }
+  // Descarga local: no guarda documentos ni modifica empleados o pagos.
+  const descargarPdf = (data: FormState, esBorrador: boolean) => {
     if (!esReciboSalario(data.tipo_finiquito) && (!['RENUNCIA', 'RENUNCIA VOLUNTARIA'].includes(data.tipo_finiquito.trim().toUpperCase()) || !['RENUNCIA', 'RENUNCIA VOLUNTARIA'].includes(data.motivo_baja.trim().toUpperCase()))) {
       setMensaje('La plantilla de finiquito total corresponde a renuncia. Revisa el tipo y motivo del documento.')
       return
     }
-    if (!data.nombre_empleado || !data.fecha_ingreso || !data.fecha_salida) {
-      setMensaje('Completa empleado, fecha de ingreso y fecha de salida antes de imprimir.')
+    if (!data.nombre_empleado.trim() || !data.fecha_ingreso || !data.fecha_salida || !data.fecha_documento) {
+      setMensaje('Completa el empleado y las fechas del documento antes de descargar.')
       return
     }
 
-    if (!data.monto_total.trim() || !Number.isFinite(Number(data.monto_total)) || Number(data.monto_total) < 0 || data.fecha_salida < data.fecha_ingreso) {
+    const monto = Number(data.monto_total)
+    if (!data.monto_total.trim() || !Number.isFinite(monto) || monto < 0 || monto > 100000000 || Math.abs(monto * 100 - Math.round(monto * 100)) > 0.000001 || (esReciboSalario(data.tipo_finiquito) && monto <= 0) || data.fecha_salida < data.fecha_ingreso || data.fecha_documento < data.fecha_salida) {
       setMensaje('Completa un monto válido y revisa las fechas antes de descargar.')
+      return
+    }
+    if ([data.lugar, data.empresa_nombre, data.descripcion_personal, data.motivo_baja, data.forma_pago].some(value => !value.trim())) {
+      setMensaje('Completa los datos del documento antes de descargar.')
       return
     }
     try {
       const doc = buildFiniquitoPdf(data)
       const nombre = data.nombre_empleado.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9]+/g, '_')
-      doc.save(`${esReciboSalario(data.tipo_finiquito) ? 'Recibo_salario' : 'Finiquito'}_${nombre}_${data.fecha_salida}.pdf`)
-      setMensaje('PDF generado. La descarga no registra ni confirma un pago.')
+      doc.save(`${esBorrador ? 'Borrador_' : ''}${esReciboSalario(data.tipo_finiquito) ? 'Recibo_salario' : 'Finiquito'}_${nombre}_${data.fecha_salida}.pdf`)
+      setMensaje(esBorrador
+        ? 'PDF descargado para revisión. No se guardó ni emitió el documento, no se modificó el estado laboral y no se registró ningún pago.'
+        : 'PDF generado. La descarga no registra ni confirma un pago.')
     } catch (err) {
       setMensaje(`No se pudo generar el PDF: ${err instanceof Error ? err.message : String(err)}`)
     }
+  }
+
+  const imprimirFormulario = async (source: Finiquito) => {
+    if (!datosListos || loading || enOperacion.current) return
+    if (source.estado === 'ANULADO') {
+      setMensaje('No se puede descargar un documento anulado.')
+      return
+    }
+    enOperacion.current = true
+    try {
+      const res = await supabase.from('rrhh_finiquitos').select('*').eq('id', source.id).single()
+      if (res.error || !res.data) throw new Error(res.error?.message || 'Documento no encontrado')
+      const actual = res.data as Finiquito
+      if (actual.estado !== source.estado || actual.updated_at !== source.updated_at) {
+        setDatosListos(false)
+        setMensaje('El documento cambió. Actualiza los registros antes de descargar.')
+        return
+      }
+      descargarPdf(formularioDesdeDocumento(actual), actual.estado === 'BORRADOR')
+    } catch (err) {
+      setMensaje(`No se pudo verificar el documento guardado: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      enOperacion.current = false
+    }
+  }
+
+  const descargarFormularioActual = () => {
+    if (saving || loading || !datosListos || enOperacion.current) return
+    if (documentoOriginal?.estado === 'ANULADO') return
+    if (documentoOriginal?.estado === 'EMITIDO') {
+      void imprimirFormulario(documentoOriginal)
+      return
+    }
+    // Aunque se haya seleccionado Emitido en el formulario, solo el guardado
+    // exitoso convierte el borrador en un documento emitido.
+    descargarPdf(form, true)
   }
 
   const guardarFiniquito = async () => {
@@ -932,8 +953,8 @@ export default function RrhhFiniquitosPage() {
             </button>
             <button
               type="button"
-              onClick={() => documentoOriginal && void imprimirFormulario(documentoOriginal)}
-              disabled={saving || loading || !datosListos || documentoOriginal?.estado !== 'EMITIDO'}
+              onClick={descargarFormularioActual}
+              disabled={saving || loading || !datosListos || !form.empleado_id || documentoOriginal?.estado === 'ANULADO'}
               className="px-4 py-2 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:bg-slate-400"
             >
               Descargar PDF
@@ -941,7 +962,7 @@ export default function RrhhFiniquitosPage() {
           </div>
 
           <p className="text-xs text-slate-600 mt-3">
-            Un borrador no cambia el estado laboral. Emitir un finiquito total por renuncia registra la baja si corresponde. Los recibos salariales no cambian el estado laboral. La emisión y la descarga no confirman un pago; el PDF solo se descarga de documentos emitidos y guardados. Anular un documento no reactiva al empleado.
+            Puedes descargar el PDF sin guardar ni dar de baja al empleado. Si aún no se ha emitido, el archivo se identifica como borrador en su nombre. Guardar un borrador no cambia el estado laboral. Emitir un finiquito total por renuncia registra la baja si corresponde; ni emitir ni descargar confirma un pago. Anular no reactiva al empleado. Firma el documento solo cuando los conceptos declarados hayan sido pagados.
           </p>
         </section>
 
@@ -1039,7 +1060,7 @@ export default function RrhhFiniquitosPage() {
                         <button
                           type="button"
                           onClick={() => void imprimirFormulario(finiquito)}
-                          disabled={saving || loading || !datosListos || finiquito.estado !== 'EMITIDO'}
+                          disabled={saving || loading || !datosListos || finiquito.estado === 'ANULADO'}
                           className="px-2 py-1 rounded bg-blue-600 text-white disabled:bg-slate-400"
                         >
                           PDF
