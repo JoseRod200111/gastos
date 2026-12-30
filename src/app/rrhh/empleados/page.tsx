@@ -59,6 +59,7 @@ type Distribucion = {
 
 type FormState = {
   id: number | null
+  revision: string | null
   codigo: string
   nombre: string
   dpi: string
@@ -79,6 +80,7 @@ type FormState = {
 
 const emptyForm = (): FormState => ({
   id: null,
+  revision: null,
   codigo: '',
   nombre: '',
   dpi: '',
@@ -124,52 +126,56 @@ export default function RrhhEmpleadosPage() {
 
   const [busqueda, setBusqueda] = useState('')
   const [estadoFiltro, setEstadoFiltro] = useState<'ACTIVO' | 'BAJA' | 'TODOS'>('ACTIVO')
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [datosListos, setDatosListos] = useState(false)
+  const [distribucionOriginal, setDistribucionOriginal] = useState<Record<number, string>>({})
   const [saving, setSaving] = useState(false)
   const [mensaje, setMensaje] = useState('')
 
   const cargarTodo = async () => {
     setLoading(true)
+    setDatosListos(false)
     setMensaje('')
+    try {
+      const [empleadosRes, clientesRes, empresasRes, divisionesRes, areasRes, distRes] = await Promise.all([
+        supabase
+          .from('rrhh_empleados')
+          .select(
+            'id,codigo,nombre_completo,dpi,nit,telefono,direccion,fecha_ingreso,fecha_baja,motivo_baja,estado,salario_base,bono_produccion_diario,cliente_id,empresa_id,division_id,observaciones,updated_at'
+          )
+          .order('nombre_completo', { ascending: true }),
+        supabase.from('clientes').select('id,nombre,nit').order('nombre', { ascending: true }),
+        supabase.from('empresas').select('id,nombre').order('nombre', { ascending: true }),
+        supabase.from('divisiones').select('id,nombre').order('nombre', { ascending: true }),
+        supabase
+          .from('rrhh_areas')
+          .select('id,codigo,nombre,activo')
+          .order('id', { ascending: true }),
+        supabase.from('rrhh_empleado_distribucion').select('id,empleado_id,area_id,porcentaje'),
+      ])
 
-    const [empleadosRes, clientesRes, empresasRes, divisionesRes, areasRes, distRes] = await Promise.all([
-      supabase
-        .from('rrhh_empleados')
-        .select(
-          'id,codigo,nombre_completo,dpi,nit,telefono,direccion,fecha_ingreso,fecha_baja,motivo_baja,estado,salario_base,bono_produccion_diario,cliente_id,empresa_id,division_id,observaciones,updated_at'
-        )
-        .order('nombre_completo', { ascending: true }),
-      supabase.from('clientes').select('id,nombre,nit').order('nombre', { ascending: true }),
-      supabase.from('empresas').select('id,nombre').order('nombre', { ascending: true }),
-      supabase.from('divisiones').select('id,nombre').order('nombre', { ascending: true }),
-      supabase
-        .from('rrhh_areas')
-        .select('id,codigo,nombre,activo')
-        .eq('activo', true)
-        .order('id', { ascending: true }),
-      supabase.from('rrhh_empleado_distribucion').select('id,empleado_id,area_id,porcentaje'),
-    ])
+      const errorCarga = [empleadosRes, clientesRes, empresasRes, divisionesRes, areasRes, distRes].find((r) => r.error)?.error
+      if (errorCarga) throw new Error(errorCarga.message)
 
-    if (empleadosRes.error) setMensaje(`Error cargando empleados: ${empleadosRes.error.message}`)
-    if (clientesRes.error) setMensaje(`Error cargando clientes: ${clientesRes.error.message}`)
-    if (empresasRes.error) setMensaje(`Error cargando empresas: ${empresasRes.error.message}`)
-    if (divisionesRes.error) setMensaje(`Error cargando divisiones: ${divisionesRes.error.message}`)
-    if (areasRes.error) setMensaje(`Error cargando áreas: ${areasRes.error.message}`)
-    if (distRes.error) setMensaje(`Error cargando distribución: ${distRes.error.message}`)
+      setEmpleados((empleadosRes.data || []) as Empleado[])
+      setClientes((clientesRes.data || []) as Cliente[])
+      setEmpresas((empresasRes.data || []) as Empresa[])
+      setDivisiones((divisionesRes.data || []) as Division[])
+      setAreas((areasRes.data || []) as Area[])
+      setDistribuciones((distRes.data || []) as Distribucion[])
 
-    setEmpleados((empleadosRes.data || []) as Empleado[])
-    setClientes((clientesRes.data || []) as Cliente[])
-    setEmpresas((empresasRes.data || []) as Empresa[])
-    setDivisiones((divisionesRes.data || []) as Division[])
-    setAreas((areasRes.data || []) as Area[])
-    setDistribuciones((distRes.data || []) as Distribucion[])
-
-    setLoading(false)
+      setDatosListos(true)
+      return true
+    } catch (error) {
+      setMensaje(`No se pudieron cargar los datos: ${error instanceof Error ? error.message : String(error)}. Actualiza antes de guardar.`)
+      return false
+    } finally {
+      setLoading(false)
+    }
   }
 
   useEffect(() => {
     cargarTodo()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
@@ -216,8 +222,12 @@ export default function RrhhEmpleadosPage() {
   }, [busqueda, empleados, estadoFiltro])
 
   const totalDistribucion = useMemo(() => {
-    return Object.values(porcentajes).reduce((acc, value) => acc + toNum(value), 0)
+    return Object.values(porcentajes).reduce((acc, value) => acc + Math.round(toNum(value) * 100), 0) / 100
   }, [porcentajes])
+  const cambioDistribucion = form.id === null || [...new Set([...Object.keys(porcentajes), ...Object.keys(distribucionOriginal)])]
+    .some((id) => toNum(porcentajes[Number(id)]) !== toNum(distribucionOriginal[Number(id)]))
+  const areasVisibles = areas.filter((area) => area.activo || toNum(porcentajes[area.id]) > 0 || toNum(distribucionOriginal[area.id]) > 0)
+  const ocupados = useMemo(() => new Set(empleados.filter((e) => e.id !== form.id && e.cliente_id !== null).map((e) => e.cliente_id)), [empleados, form.id])
 
   const salarioDiario = useMemo(() => toNum(form.salario_base) / 30, [form.salario_base])
   const salarioHora = useMemo(() => salarioDiario / 8, [salarioDiario])
@@ -230,6 +240,7 @@ export default function RrhhEmpleadosPage() {
     })
 
     setForm(emptyForm())
+    setDistribucionOriginal({})
     setPorcentajes(inicial)
     setMensaje('')
   }
@@ -245,6 +256,7 @@ export default function RrhhEmpleadosPage() {
 
     setForm({
       id: empleado.id,
+      revision: empleado.updated_at,
       codigo: empleado.codigo || '',
       nombre: empleado.nombre_completo || '',
       dpi: empleado.dpi || '',
@@ -255,8 +267,8 @@ export default function RrhhEmpleadosPage() {
       estado: empleado.estado || 'ACTIVO',
       fecha_baja: empleado.fecha_baja || '',
       motivo_baja: empleado.motivo_baja || '',
-      salario_base: String(empleado.salario_base || ''),
-      bono_produccion_diario: String(empleado.bono_produccion_diario || ''),
+      salario_base: String(empleado.salario_base ?? 0),
+      bono_produccion_diario: String(empleado.bono_produccion_diario ?? 0),
       cliente_id: empleado.cliente_id ? String(empleado.cliente_id) : '',
       empresa_id: empleado.empresa_id ? String(empleado.empresa_id) : '',
       division_id: empleado.division_id ? String(empleado.division_id) : '',
@@ -264,6 +276,7 @@ export default function RrhhEmpleadosPage() {
     })
 
     setPorcentajes(nuevoPorcentaje)
+    setDistribucionOriginal({ ...nuevoPorcentaje })
     setMensaje('')
   }
 
@@ -271,10 +284,17 @@ export default function RrhhEmpleadosPage() {
     if (!form.codigo.trim()) return 'Ingrese un código o ID interno del empleado.'
     if (!form.nombre.trim()) return 'Ingrese el nombre del empleado.'
     if (!form.fecha_ingreso) return 'Ingrese la fecha de ingreso.'
-    if (toNum(form.salario_base) < 0) return 'El salario base no puede ser negativo.'
-    if (toNum(form.bono_produccion_diario) < 0) return 'El bono de producción no puede ser negativo.'
-    if (totalDistribucion > 100) return 'La distribución por áreas no puede superar 100%.'
-    if (form.estado === 'BAJA' && !form.fecha_baja) return 'Ingrese la fecha de baja.'
+    if (!datosListos || loading) return 'Actualiza los datos antes de guardar.'
+    if (form.id !== null && !form.revision) return 'Selecciona nuevamente el empleado antes de guardar.'
+    if (form.id !== null && empleados.find((e) => e.id === form.id)?.updated_at !== form.revision) return 'El empleado cambió. Selecciónalo nuevamente antes de guardar.'
+    const decimalValido = (value: string, max = Infinity) => /^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(value.trim()) && Number.isFinite(Number(value)) && Number(value) <= max
+    if (!decimalValido(form.salario_base)) return 'Ingrese un salario válido, no negativo y de hasta dos decimales.'
+    if (!decimalValido(form.bono_produccion_diario || '0')) return 'Ingrese un bono válido, no negativo y de hasta dos decimales.'
+    if (Object.values(porcentajes).some((value) => !decimalValido(value || '0', 100))) return 'Los porcentajes deben estar entre 0 y 100, con hasta dos decimales.'
+    if (cambioDistribucion && totalDistribucion !== 100) return 'La distribución nueva o modificada debe sumar exactamente 100%.'
+    if (cambioDistribucion && areas.some((area) => !area.activo && toNum(porcentajes[area.id]) > 0)) return 'No se pueden asignar porcentajes a áreas inactivas.'
+    const anterior = empleados.find((e) => e.id === form.id)
+    if (form.cliente_id && Number(form.cliente_id) !== anterior?.cliente_id && ocupados.has(Number(form.cliente_id))) return 'El cliente seleccionado ya pertenece a otro empleado.'
     return ''
   }
 
@@ -300,121 +320,53 @@ export default function RrhhEmpleadosPage() {
   }
 
   const guardarEmpleado = async () => {
+    if (saving || loading) return
     const errorValidacion = validar()
-
     if (errorValidacion) {
       setMensaje(errorValidacion)
       return
     }
-
     setSaving(true)
     setMensaje('')
-
-    const { data: authData } = await supabase.auth.getUser()
-    const userId = authData?.user?.id ?? null
-    const userEmail = authData?.user?.email ?? null
-    const now = new Date().toISOString()
-
-    const payload = {
-      codigo: form.codigo.trim(),
-      nombre_completo: form.nombre.trim(),
-      dpi: form.dpi.trim() || null,
-      nit: form.nit.trim() || null,
-      telefono: form.telefono.trim() || null,
-      direccion: form.direccion.trim() || null,
-      fecha_ingreso: form.fecha_ingreso,
-      estado: form.estado,
-      fecha_baja: form.estado === 'BAJA' ? form.fecha_baja || todayISO() : null,
-      motivo_baja: form.estado === 'BAJA' ? form.motivo_baja.trim() || null : null,
-      salario_base: toNum(form.salario_base),
-      bono_produccion_diario: toNum(form.bono_produccion_diario),
-      cliente_id: form.cliente_id ? Number(form.cliente_id) : null,
-      empresa_id: form.empresa_id ? Number(form.empresa_id) : null,
-      division_id: form.division_id ? Number(form.division_id) : null,
-      observaciones: form.observaciones.trim() || null,
-      user_id: userId,
-      updated_at: now,
-      editado_por: userEmail,
-      editado_en: now,
-    }
-
-    let empleadoId = form.id
-    let accion = 'ACTUALIZAR'
-
-    if (form.id) {
-      const { error } = await supabase.from('rrhh_empleados').update(payload).eq('id', form.id)
-
-      if (error) {
-        setMensaje(`Error actualizando empleado: ${error.message}`)
-        setSaving(false)
+    try {
+      const payload = {
+        codigo: form.codigo.trim(),
+        nombre_completo: form.nombre.trim(),
+        dpi: form.dpi.trim() || null,
+        nit: form.nit.trim() || null,
+        telefono: form.telefono.trim() || null,
+        direccion: form.direccion.trim() || null,
+        fecha_ingreso: form.fecha_ingreso,
+        salario_base: Number(form.salario_base),
+        bono_produccion_diario: Number(form.bono_produccion_diario || '0'),
+        cliente_id: form.cliente_id ? Number(form.cliente_id) : null,
+        empresa_id: form.empresa_id ? Number(form.empresa_id) : null,
+        division_id: form.division_id ? Number(form.division_id) : null,
+        observaciones: form.observaciones.trim() || null,
+      }
+      const filasDistribucion = Object.entries(porcentajes)
+        .map(([areaId, porcentaje]) => ({ area_id: Number(areaId), porcentaje: Number(porcentaje || '0') }))
+        .filter((row) => row.porcentaje > 0)
+      const { data, error } = await supabase.rpc('rrhh_guardar_empleado_operativo', {
+        p_id: form.id,
+        p_revision: form.revision,
+        p_datos: payload,
+        p_distribucion: filasDistribucion,
+      })
+      if (error) throw new Error(error.message)
+      if (!data?.id || !data?.revision) {
+        setDatosListos(false)
+        setMensaje('No se recibió confirmación del guardado. Actualiza y verifica el registro antes de volver a intentar.')
         return
       }
-    } else {
-      accion = 'CREAR'
-
-      const { data, error } = await supabase
-        .from('rrhh_empleados')
-        .insert(payload)
-        .select('id')
-        .single()
-
-      if (error) {
-        setMensaje(`Error creando empleado: ${error.message}`)
-        setSaving(false)
-        return
-      }
-
-      empleadoId = Number(data?.id)
-    }
-
-    if (!empleadoId) {
-      setMensaje('No se pudo identificar el empleado guardado.')
+      limpiarFormulario()
+      const recargado = await cargarTodo()
+      setMensaje(recargado ? 'Empleado y distribución guardados correctamente.' : 'Empleado guardado. No se pudo actualizar la lista; vuelve a cargar los datos.')
+    } catch (error) {
+      setMensaje(`No se pudo confirmar el guardado: ${error instanceof Error ? error.message : String(error)}. Si se interrumpió la conexión, actualiza antes de reintentar.`)
+    } finally {
       setSaving(false)
-      return
     }
-
-    const { error: deleteDistError } = await supabase
-      .from('rrhh_empleado_distribucion')
-      .delete()
-      .eq('empleado_id', empleadoId)
-
-    if (deleteDistError) {
-      setMensaje(`Empleado guardado, pero falló la distribución: ${deleteDistError.message}`)
-      setSaving(false)
-      return
-    }
-
-    const filasDistribucion = areas
-      .map((area) => ({
-        empleado_id: empleadoId,
-        area_id: area.id,
-        porcentaje: toNum(porcentajes[area.id]),
-      }))
-      .filter((row) => row.porcentaje > 0)
-
-    if (filasDistribucion.length > 0) {
-      const { error: insertDistError } = await supabase
-        .from('rrhh_empleado_distribucion')
-        .insert(filasDistribucion)
-
-      if (insertDistError) {
-        setMensaje(`Empleado guardado, pero falló la distribución: ${insertDistError.message}`)
-        setSaving(false)
-        return
-      }
-    }
-
-    await guardarAuditoria(empleadoId, accion, accion === 'CREAR' ? 'Empleado creado' : 'Empleado actualizado', {
-      empleado: payload,
-      distribucion: filasDistribucion,
-    })
-
-    await cargarTodo()
-    setMensaje('Empleado guardado correctamente.')
-
-    if (!form.id) limpiarFormulario()
-
-    setSaving(false)
   }
 
   const darDeBaja = async (empleado: Empleado) => {
@@ -454,8 +406,9 @@ export default function RrhhEmpleadosPage() {
       motivo_baja: motivo.trim() || null,
     })
 
-    await cargarTodo()
-    setMensaje('Empleado dado de baja correctamente.')
+    if (form.id === empleado.id) limpiarFormulario()
+    const recargado = await cargarTodo()
+    setMensaje(recargado ? 'Empleado dado de baja correctamente.' : 'Operación realizada. No se pudo recargar la lista; actualiza los datos.')
   }
 
   const reactivar = async (empleado: Empleado) => {
@@ -486,8 +439,9 @@ export default function RrhhEmpleadosPage() {
     }
 
     await guardarAuditoria(empleado.id, 'REACTIVAR', 'Empleado reactivado', {})
-    await cargarTodo()
-    setMensaje('Empleado reactivado correctamente.')
+    if (form.id === empleado.id) limpiarFormulario()
+    const recargado = await cargarTodo()
+    setMensaje(recargado ? 'Empleado reactivado correctamente.' : 'Operación realizada. No se pudo recargar la lista; actualiza los datos.')
   }
 
   return (
@@ -503,10 +457,10 @@ export default function RrhhEmpleadosPage() {
         </div>
 
         <Link
-          href="/menu"
+          href="/rrhh"
           className="ml-auto bg-slate-700 hover:bg-slate-800 text-white px-4 py-2 rounded text-sm"
         >
-          Volver al menú
+          Volver a RRHH
         </Link>
       </div>
 
@@ -514,6 +468,7 @@ export default function RrhhEmpleadosPage() {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <section className="border rounded-lg p-4 bg-white shadow-sm">
+          <fieldset disabled={saving || loading || !datosListos} className="min-w-0">
           <div className="flex items-center justify-between mb-3">
             <h2 className="font-semibold">Datos del empleado</h2>
 
@@ -643,8 +598,8 @@ export default function RrhhEmpleadosPage() {
               >
                 <option value="">No vinculado a cliente</option>
                 {clientes.map((cliente) => (
-                  <option key={cliente.id} value={cliente.id}>
-                    {cliente.nombre} {cliente.nit ? `— ${cliente.nit}` : ''}
+                  <option key={cliente.id} value={cliente.id} disabled={ocupados.has(cliente.id) && String(cliente.id) !== form.cliente_id}>
+                    {cliente.nombre} {cliente.nit ? `— ${cliente.nit}` : ''}{ocupados.has(cliente.id) ? ' (vinculado)' : ''}
                   </option>
                 ))}
               </select>
@@ -680,17 +635,18 @@ export default function RrhhEmpleadosPage() {
           <div className="mt-4 border rounded p-3">
             <div className="flex items-center justify-between mb-2">
               <h3 className="font-semibold text-sm">Distribución contable por áreas</h3>
-              <span className={totalDistribucion > 100 ? 'font-bold text-red-600' : 'font-bold'}>
+              <span className={totalDistribucion === 100 ? 'font-bold text-emerald-700' : 'font-bold text-amber-700'}>
                 Total: {totalDistribucion.toFixed(2)}%
               </span>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {areas.map((area) => (
+              {areasVisibles.map((area) => (
                 <div key={area.id}>
-                  <label className="block text-xs font-semibold mb-1">{area.nombre}</label>
+                  <label className="block text-xs font-semibold mb-1">{area.nombre}{!area.activo ? ' (inactiva)' : ''}</label>
                   <input
                     type="number"
+                    min="0" max="100" step="0.01"
                     className="w-full border rounded px-3 py-2"
                     value={porcentajes[area.id] ?? '0'}
                     onChange={(e) => setPorcentajes({ ...porcentajes, [area.id]: e.target.value })}
@@ -700,13 +656,15 @@ export default function RrhhEmpleadosPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-4">
+          {totalDistribucion !== 100 && <p className="mt-2 text-xs text-amber-800">{cambioDistribucion ? 'Asigna exactamente el 100% para guardar la distribución.' : 'Distribución pendiente de completar. Puedes guardar otros datos sin modificarla.'}</p>}
+          <p className="mt-4 text-xs text-gray-600">Estado laboral: utiliza las acciones Dar de baja o Reactivar de la lista. Los datos siguientes son de consulta.</p>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">
             <div>
               <label className="block text-xs font-semibold mb-1">Estado</label>
               <select
                 className="w-full border rounded px-3 py-2"
                 value={form.estado}
-                onChange={(e) => setForm({ ...form, estado: e.target.value as 'ACTIVO' | 'BAJA' })}
+                disabled
               >
                 <option value="ACTIVO">Activo</option>
                 <option value="BAJA">Dado de baja</option>
@@ -719,8 +677,8 @@ export default function RrhhEmpleadosPage() {
                 type="date"
                 className="w-full border rounded px-3 py-2"
                 value={form.fecha_baja}
-                onChange={(e) => setForm({ ...form, fecha_baja: e.target.value })}
-                disabled={form.estado !== 'BAJA'}
+                readOnly
+                disabled
               />
             </div>
 
@@ -729,8 +687,8 @@ export default function RrhhEmpleadosPage() {
               <input
                 className="w-full border rounded px-3 py-2"
                 value={form.motivo_baja}
-                onChange={(e) => setForm({ ...form, motivo_baja: e.target.value })}
-                disabled={form.estado !== 'BAJA'}
+                readOnly
+                disabled
               />
             </div>
           </div>
@@ -749,7 +707,7 @@ export default function RrhhEmpleadosPage() {
             <button
               type="button"
               onClick={guardarEmpleado}
-              disabled={saving}
+              disabled={saving || loading || !datosListos}
               className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white px-4 py-2 rounded"
             >
               {saving ? 'Guardando...' : 'Guardar empleado'}
@@ -763,6 +721,7 @@ export default function RrhhEmpleadosPage() {
               Limpiar
             </button>
           </div>
+          </fieldset>
         </section>
 
         <section className="border rounded-lg p-4 bg-white shadow-sm">
@@ -790,7 +749,7 @@ export default function RrhhEmpleadosPage() {
           <button
             type="button"
             onClick={cargarTodo}
-            disabled={loading}
+            disabled={loading || saving}
             className="mb-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white px-4 py-2 rounded"
           >
             {loading ? 'Cargando...' : 'Actualizar'}
@@ -806,6 +765,7 @@ export default function RrhhEmpleadosPage() {
                   <th className="p-2 text-left">Bono diario</th>
                   <th className="p-2 text-left">Cliente</th>
                   <th className="p-2 text-left">Empresa / división</th>
+                  <th className="p-2 text-left">Distribución</th>
                   <th className="p-2 text-left">Estado</th>
                   <th className="p-2 text-left">Acciones</th>
                 </tr>
@@ -816,6 +776,7 @@ export default function RrhhEmpleadosPage() {
                   const cliente = empleado.cliente_id ? clientesMap.get(empleado.cliente_id) : null
                   const empresa = empleado.empresa_id ? empresasMap.get(empleado.empresa_id) : null
                   const division = empleado.division_id ? divisionesMap.get(empleado.division_id) : null
+                  const totalArea = distribuciones.filter((d) => d.empleado_id === empleado.id).reduce((sum, d) => sum + Math.round(toNum(d.porcentaje) * 100), 0) / 100
 
                   return (
                     <tr key={empleado.id} className="border-t align-top">
@@ -832,6 +793,7 @@ export default function RrhhEmpleadosPage() {
                         <div>{empresa?.nombre || '—'}</div>
                         <div className="text-xs text-gray-600">{division?.nombre || '—'}</div>
                       </td>
+                      <td className="p-2"><span className={totalArea === 100 ? 'text-emerald-700' : 'text-amber-800'}>{totalArea === 0 ? 'Sin asignar' : `${totalArea.toFixed(2)}%`}</span></td>
                       <td className="p-2">
                         <span className={empleado.estado === 'ACTIVO' ? 'font-semibold text-emerald-700' : 'font-semibold text-red-700'}>
                           {empleado.estado === 'ACTIVO' ? 'Activo' : 'Baja'}
@@ -843,6 +805,7 @@ export default function RrhhEmpleadosPage() {
                           <button
                             type="button"
                             onClick={() => seleccionarEmpleado(empleado)}
+                            disabled={saving || loading || !datosListos}
                             className="bg-slate-700 hover:bg-slate-800 text-white px-3 py-1 rounded"
                           >
                             Ver / Editar
@@ -852,6 +815,7 @@ export default function RrhhEmpleadosPage() {
                             <button
                               type="button"
                               onClick={() => darDeBaja(empleado)}
+                            disabled={saving || loading || !datosListos}
                               className="bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded"
                             >
                               Dar de baja
@@ -860,6 +824,7 @@ export default function RrhhEmpleadosPage() {
                             <button
                               type="button"
                               onClick={() => reactivar(empleado)}
+                            disabled={saving || loading || !datosListos}
                               className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1 rounded"
                             >
                               Reactivar
@@ -873,7 +838,7 @@ export default function RrhhEmpleadosPage() {
 
                 {empleadosFiltrados.length === 0 && (
                   <tr>
-                    <td className="p-3 text-gray-600" colSpan={8}>
+                    <td className="p-3 text-gray-600" colSpan={9}>
                       No hay empleados con los filtros aplicados.
                     </td>
                   </tr>
