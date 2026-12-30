@@ -7,12 +7,6 @@ import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { supabase } from '@/lib/supabaseClient'
 
-type Area = {
-  id: number
-  codigo: string
-  nombre: string
-}
-
 type Empleado = {
   id: number
   codigo: string
@@ -23,12 +17,6 @@ type Empleado = {
   fecha_ingreso: string
   fecha_baja: string | null
   estado: 'ACTIVO' | 'BAJA'
-}
-
-type Distribucion = {
-  empleado_id: number
-  area_id: number
-  porcentaje: number
 }
 
 type Periodo = {
@@ -78,6 +66,79 @@ type PlanillaGuardada = {
   estado: 'PENDIENTE' | 'PAGADO' | 'ANULADO'
   fecha_pago: string | null
   observaciones: string | null
+}
+
+type FichaReporteGuardada = {
+  id: number
+  empleado_id: number
+  updated_at: string
+  estado: PlanillaGuardada['estado']
+  dias_trabajados: number
+  horas_extra: number
+  total_devengado: number
+  total_descuentos: number
+  liquido_pagar: number
+  rrhh_planilla_area_costo: {
+    area_id: number
+    porcentaje: number
+    monto: number
+    rrhh_areas: { nombre: string } | null
+  }[]
+}
+
+const centavos = (valor: number | string) => {
+  if (valor == null || String(valor).trim() === '' || !Number.isFinite(Number(valor))) {
+    throw new Error('La ficha contiene un importe guardado inválido.')
+  }
+  const cents = Math.round(Number(valor) * 100)
+  if (!Number.isSafeInteger(cents)) throw new Error('Importe fuera de rango.')
+  return cents
+}
+
+const resumirCostosGuardados = (fichas: FichaReporteGuardada[]) => {
+  const porArea = new Map<number, { nombre: string; monto: number }>()
+  let distribuido = 0
+  let sinAsignar = 0
+  let diferencia = 0
+  let fichasSinAsignar = 0
+  let fichasConDiferencia = 0
+  for (const f of fichas) {
+    if (f.estado === 'ANULADO') continue
+    if (!Array.isArray(f.rrhh_planilla_area_costo)) throw new Error(`No se pudo leer la distribución de la ficha #${f.id}.`)
+    let subtotal = 0
+    let porcentaje = 0
+    for (const d of f.rrhh_planilla_area_costo) {
+      const monto = centavos(d.monto)
+      const pct = centavos(d.porcentaje)
+      if (pct < 0 || pct > 10000) throw new Error(`Porcentaje inválido en ficha #${f.id}.`)
+      porcentaje += pct
+      subtotal += monto
+      if (pct === 0 && monto === 0) continue
+      const id = Number(d.area_id)
+      const area = porArea.get(id) || { nombre: d.rrhh_areas?.nombre || `Área #${id}`, monto: 0 }
+      area.monto += monto
+      porArea.set(id, area)
+    }
+    distribuido += subtotal
+    const liquido = centavos(f.liquido_pagar)
+    const restante = liquido - subtotal
+    if (porcentaje < 10000) {
+      // Separar lo que no tiene porcentaje asignado de diferencias en los importes guardados.
+      const noAsignado = Math.round(liquido * (10000 - porcentaje) / 10000)
+      sinAsignar += noAsignado
+      fichasSinAsignar++
+      const diferenciaFicha = restante - noAsignado
+      diferencia += diferenciaFicha
+      if (diferenciaFicha !== 0) fichasConDiferencia++
+    } else {
+      diferencia += restante
+      if (restante !== 0 || porcentaje !== 10000) fichasConDiferencia++
+    }
+  }
+  return {
+    areas: Array.from(porArea.values()).sort((a, b) => a.nombre.localeCompare(b.nombre)),
+    distribuido, sinAsignar, diferencia, fichasSinAsignar, fichasConDiferencia,
+  }
 }
 
 type PlanillaRow = {
@@ -312,8 +373,6 @@ export default function RrhhPlanillaPage() {
   const [mes, setMes] = useState(String(now.getMonth() + 1))
   const [quincena, setQuincena] = useState<'1' | '2'>(now.getDate() <= 15 ? '1' : '2')
 
-  const [areas, setAreas] = useState<Area[]>([])
-  const [distribuciones, setDistribuciones] = useState<Distribucion[]>([])
   const [periodo, setPeriodo] = useState<Periodo | null>(null)
   const [filas, setFilas] = useState<PlanillaRow[]>([])
   const [parametros, setParametros] = useState<Parametros>(defaultParametros)
@@ -322,6 +381,7 @@ export default function RrhhPlanillaPage() {
 
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [reporting, setReporting] = useState(false)
   const [savingFichaEmpleadoId, setSavingFichaEmpleadoId] = useState<number | null>(null)
   const [pagandoEmpleadoId, setPagandoEmpleadoId] = useState<number | null>(null)
   const [dirtyIds, setDirtyIds] = useState<number[]>([])
@@ -368,22 +428,10 @@ export default function RrhhPlanillaPage() {
     })
   }, [filas, busquedaEmpleado, estadoFiltro])
 
-  const distribucionesPorEmpleado = useMemo(() => {
-    const map = new Map<number, Distribucion[]>()
-
-    distribuciones.forEach((d) => {
-      const arr = map.get(d.empleado_id) || []
-      arr.push(d)
-      map.set(d.empleado_id, arr)
-    })
-
-    return map
-  }, [distribuciones])
-
   const cargarCatalogos = async () => {
     setMensaje('')
 
-    const [empRes, areaRes, distRes, paramsRes] = await Promise.all([
+    const [empRes, paramsRes] = await Promise.all([
       supabase
         .from('rrhh_empleados')
         .select('id,codigo,nombre_completo,salario_base,bono_produccion_diario,cliente_id,fecha_ingreso,fecha_baja,estado')
@@ -392,28 +440,12 @@ export default function RrhhPlanillaPage() {
         .order('codigo', { ascending: true }),
 
       supabase
-        .from('rrhh_areas')
-        .select('id,codigo,nombre')
-        .eq('activo', true)
-        .order('id', { ascending: true }),
-
-      supabase
-        .from('rrhh_empleado_distribucion')
-        .select('empleado_id,area_id,porcentaje'),
-
-      supabase
         .from('rrhh_parametros')
         .select('clave,valor')
         .eq('activo', true),
     ])
 
     if (empRes.error) throw new Error(`Error cargando empleados: ${empRes.error.message}`)
-    if (areaRes.error) throw new Error(`Error cargando áreas: ${areaRes.error.message}`)
-    if (distRes.error) throw new Error(`Error cargando distribución: ${distRes.error.message}`)
-
-    setAreas((areaRes.data || []) as Area[])
-    setDistribuciones((distRes.data || []) as Distribucion[])
-
     if (paramsRes.error) throw new Error(`Error cargando parámetros: ${paramsRes.error.message}`)
     const next = { ...defaultParametros }
     if (paramsRes.data) {
@@ -1296,8 +1328,9 @@ export default function RrhhPlanillaPage() {
   }
 
   const imprimirReporteGeneral = async () => {
+    if (loading || saving || reporting || pagandoEmpleadoId !== null) return
     if (
-      !mismoPeriodo ||
+      !mismoPeriodo || !periodo ||
       filas.length === 0 ||
       dirtyIds.length ||
       filas.some((r) => !r.id)
@@ -1308,117 +1341,85 @@ export default function RrhhPlanillaPage() {
       return
     }
 
-    const doc = new jsPDF(
-      'l',
-      'mm',
-      'letter'
-    ) as AutoTableDoc
+    setReporting(true)
+    try {
+      // Consultar los importes de cada ficha y sus costos guardados en una sola lectura.
+      // No usar la distribución actual del empleado, ni excluir áreas hoy inactivas.
+      const { data, error } = await supabase
+        .from('rrhh_planilla_empleado')
+        .select('id,empleado_id,updated_at,estado,dias_trabajados,horas_extra,total_devengado,total_descuentos,liquido_pagar,rrhh_planilla_area_costo(area_id,porcentaje,monto,rrhh_areas(nombre))')
+        .eq('periodo_id', periodo.id)
+        .neq('estado', 'ANULADO')
+        .order('id', { ascending: true })
+      if (error) throw new Error(`No se pudo consultar la distribución guardada: ${error.message}`)
+      const guardadas = (data || []) as unknown as FichaReporteGuardada[]
+      const vigentes = filas.filter((row) => row.estado !== 'ANULADO')
+      const porId = new Map(guardadas.map((f) => [Number(f.id), f]))
+      if (guardadas.length !== vigentes.length || vigentes.some((row) => {
+        const f = porId.get(Number(row.id))
+        return !f || f.updated_at !== row.revision || f.estado !== row.estado ||
+          Number(f.empleado_id) !== row.empleado_id ||
+          centavos(f.total_devengado) !== centavos(row.total_devengado) ||
+          centavos(f.total_descuentos) !== centavos(row.total_descuentos) ||
+          centavos(f.liquido_pagar) !== centavos(row.liquido_pagar)
+      })) {
+        throw new Error('Las fichas guardadas no coinciden con la pantalla. Recarga la planilla; si persiste, revisa las fichas del período antes de emitir el reporte.')
+      }
+      if (guardadas.length === 0) throw new Error('No hay fichas vigentes guardadas para este reporte.')
+      const totales = guardadas.reduce((acc, f) => ({
+        devengado: acc.devengado + centavos(f.total_devengado),
+        descuentos: acc.descuentos + centavos(f.total_descuentos),
+        liquido: acc.liquido + centavos(f.liquido_pagar),
+      }), { devengado: 0, descuentos: 0, liquido: 0 })
+      const distribucion = resumirCostosGuardados(guardadas)
+      const doc = new jsPDF('l', 'mm', 'letter') as AutoTableDoc
+      await addHeader(doc, 'REPORTE GENERAL DE PLANILLA (GUARDADO)')
 
-    await addHeader(
-      doc,
-      'REPORTE GENERAL DE PLANILLA (GUARDADO)'
-    )
+      doc.setFontSize(9)
+      doc.text(`Período: ${fechas.etiqueta}`, 14, 34)
+      doc.text(`Empleados: ${guardadas.length}`, 14, 40)
+      doc.text(`Devengado: ${money(totales.devengado / 100)}`, 75, 40)
+      doc.text(`Descuentos: ${money(totales.descuentos / 100)}`, 135, 40)
+      doc.text(`Líquido: ${money(totales.liquido / 100)}`, 200, 40)
 
-    doc.setFontSize(9)
-    doc.text(`Período: ${fechas.etiqueta}`, 14, 34)
-    doc.text(`Empleados: ${resumen.empleados}`, 14, 40)
-    doc.text(
-      `Devengado: ${money(resumen.devengado)}`,
-      75,
-      40
-    )
-    doc.text(
-      `Descuentos: ${money(resumen.descuentos)}`,
-      135,
-      40
-    )
-    doc.text(
-      `Líquido: ${money(resumen.liquido)}`,
-      200,
-      40
-    )
-
-    autoTable(doc, {
-      startY: 48,
-      head: [[
-        'ID',
-        'Empleado',
-        'Días',
-        'H.E.',
-        'Devengado',
-        'Descuentos',
-        'Líquido',
-        'Estado',
-      ]],
-      body: filas.filter((row) => row.estado !== 'ANULADO').map((row) => [
-        row.codigo,
-        row.nombre,
-        row.dias_trabajados,
-        row.horas_extra,
-        money(row.total_devengado),
-        money(row.total_descuentos),
-        money(row.liquido_pagar),
-        row.estado,
-      ]),
-      styles: {
-        fontSize: 7,
-        cellPadding: 1.6,
-      },
-      headStyles: {
-        fillColor: [30, 41, 59],
-      },
-    })
-
-    const areaMap = new Map<
-      number,
-      { nombre: string; monto: number }
-    >()
-
-    filas.filter((row) => row.estado !== 'ANULADO').forEach((row) => {
-      const dist =
-        distribucionesPorEmpleado.get(row.empleado_id) || []
-
-      dist.forEach((d) => {
-        const area = areas.find(
-          (a) => a.id === d.area_id
-        )
-        if (!area) return
-
-        const current = areaMap.get(area.id) || {
-          nombre: area.nombre,
-          monto: 0,
-        }
-        current.monto = round2(
-          current.monto +
-          row.liquido_pagar *
-          (toNum(d.porcentaje) / 100)
-        )
-
-        areaMap.set(area.id, current)
+      autoTable(doc, {
+        startY: 48,
+        head: [['ID', 'Empleado', 'Días', 'H.E.', 'Devengado', 'Descuentos', 'Líquido', 'Estado']],
+        body: vigentes.map((row) => {
+          const f = porId.get(Number(row.id))!
+          return [row.codigo, row.nombre, String(f.dias_trabajados), String(f.horas_extra),
+            money(f.total_devengado), money(f.total_descuentos), money(f.liquido_pagar), f.estado]
+        }),
+        styles: { fontSize: 7, cellPadding: 1.6 },
+        headStyles: { fillColor: [30, 41, 59] },
       })
-    })
 
-    const y =
-      (doc.lastAutoTable?.finalY || 48) + 8
+      const bodyCostos = distribucion.areas.map((a) => [a.nombre, money(a.monto / 100)])
+      bodyCostos.push(['Total distribuido guardado', money(distribucion.distribuido / 100)])
+      if (distribucion.fichasSinAsignar > 0) {
+        bodyCostos.push([`Sin asignar (${distribucion.fichasSinAsignar} fichas)`, money(distribucion.sinAsignar / 100)])
+      }
+      if (distribucion.fichasConDiferencia > 0) {
+        bodyCostos.push([`Diferencia en distribución guardada (${distribucion.fichasConDiferencia} fichas)`, money(distribucion.diferencia / 100)])
+      }
+      bodyCostos.push(['Total líquido de las fichas', money(totales.liquido / 100)])
 
-    autoTable(doc, {
-      startY: y,
-      head: [['Área', 'Monto distribuido']],
-      body: Array.from(areaMap.values()).map(
-        (a) => [a.nombre, money(a.monto)]
-      ),
-      styles: {
-        fontSize: 8,
-        cellPadding: 2,
-      },
-      headStyles: {
-        fillColor: [80, 80, 80],
-      },
-    })
+      autoTable(doc, {
+        startY: (doc.lastAutoTable?.finalY || 48) + 8,
+        head: [['Área / distribución guardada', 'Monto']],
+        body: bodyCostos,
+        styles: { fontSize: 8, cellPadding: 2 },
+        headStyles: { fillColor: [80, 80, 80] },
+        columnStyles: { 1: { halign: 'right' } },
+        rowPageBreak: 'avoid',
+      })
 
-    doc.save(
-      `reporte_planilla_${anio}_${String(mes).padStart(2, '0')}_Q${quincena}.pdf`
-    )
+      doc.save(`reporte_planilla_${anio}_${String(mes).padStart(2, '0')}_Q${quincena}.pdf`)
+    } catch (err) {
+      setMensaje(err instanceof Error ? err.message : 'No se pudo descargar el reporte general.')
+    } finally {
+      setReporting(false)
+    }
   }
 
   return (
@@ -1659,10 +1660,10 @@ export default function RrhhPlanillaPage() {
         <button
           type="button"
           onClick={imprimirReporteGeneral}
-          disabled={filas.length === 0}
+          disabled={filas.length === 0 || loading || saving || reporting || pagandoEmpleadoId !== null}
           className="bg-slate-800 hover:bg-slate-900 disabled:opacity-60 text-white px-4 py-2 rounded text-sm"
         >
-          PDF general
+          {reporting ? 'Generando PDF...' : 'PDF general'}
         </button>
 
         <Link
