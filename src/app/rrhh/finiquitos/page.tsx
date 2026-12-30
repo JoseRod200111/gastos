@@ -45,6 +45,15 @@ type Finiquito = {
   updated_at: string
 }
 
+type CierreSalarial = {
+  empleado_id: number
+  periodo_id: number
+  finiquito_id: number
+  fecha_pago: string | null
+}
+
+type PeriodoCierre = { id: number; fecha_inicio: string; fecha_fin: string; estado: string }
+
 type FormState = {
   id: number | null
   empleado_id: string
@@ -425,6 +434,8 @@ export default function RrhhFiniquitosPage() {
   const soloLectura = documentoOriginal !== null && documentoOriginal.estado !== 'BORRADOR'
   const [saving, setSaving] = useState(false)
   const [mensaje, setMensaje] = useState('')
+  const [cierres, setCierres] = useState<CierreSalarial[]>([])
+  const [errorCierres, setErrorCierres] = useState('')
 
   const cargarDatos = async () => {
     setLoading(true)
@@ -443,6 +454,23 @@ export default function RrhhFiniquitosPage() {
       const nuevosDocumentos = (finiquitosRes.data || []) as Finiquito[]
       setEmpleados(nuevosEmpleados)
       setFiniquitos(nuevosDocumentos)
+      // La consulta de cierres es independiente: un fallo no impide descargar PDFs.
+      try {
+        const todos: CierreSalarial[] = []
+        for (let inicio = 0; ; inicio += 500) {
+          const res = await supabase.from('rrhh_cierres_salariales')
+            .select('empleado_id,periodo_id,finiquito_id,fecha_pago')
+            .order('empleado_id').order('periodo_id').range(inicio, inicio + 499)
+          if (res.error) throw new Error(res.error.message)
+          const pagina = (res.data || []) as CierreSalarial[]
+          todos.push(...pagina)
+          if (pagina.length < 500) break
+        }
+        setCierres(todos)
+        setErrorCierres('')
+      } catch (err) {
+        setErrorCierres(`No se pudieron consultar los cierres salariales. Actualiza antes de confirmar: ${err instanceof Error ? err.message : String(err)}`)
+      }
       setDatosListos(true)
       return { empleados: nuevosEmpleados, finiquitos: nuevosDocumentos }
     } catch (err) {
@@ -687,8 +715,84 @@ export default function RrhhFiniquitosPage() {
     }
   }
 
+  const cierrePorDocumento = (doc: Finiquito) => cierres.find(c => c.finiquito_id === doc.id)
+
+  const puedeCerrarSalario = (doc: Finiquito) => {
+    const empleado = empleadosMap.get(doc.empleado_id)
+    return doc.estado === 'EMITIDO' && toNum(doc.monto_total) > 0 &&
+      empleado?.estado === 'BAJA' && empleado.fecha_baja === doc.fecha_salida &&
+      empleado.fecha_ingreso === doc.fecha_ingreso && Boolean(doc.updated_at)
+  }
+
+  const confirmarSalarioPagado = async (doc: Finiquito) => {
+    if (!datosListos || loading || enOperacion.current || errorCierres || !puedeCerrarSalario(doc) || cierrePorDocumento(doc)) return
+    enOperacion.current = true
+    setSaving(true)
+    setMensaje('')
+    try {
+      // No se deduce una quincena a partir del número de día: usar las fechas reales guardadas.
+      const periodosRes = await supabase.from('rrhh_periodos_planilla')
+        .select('id,fecha_inicio,fecha_fin,estado')
+        .lte('fecha_inicio', doc.fecha_salida).gte('fecha_fin', doc.fecha_salida).limit(2)
+      if (periodosRes.error) throw new Error(periodosRes.error.message)
+      const periodos = (periodosRes.data || []) as PeriodoCierre[]
+      if (periodos.length !== 1 || periodos[0].estado !== 'ABIERTO') {
+        setMensaje('No hay una única quincena abierta que corresponda a esta fecha de salida. Revisa el período en Planillas.')
+        return
+      }
+      const periodo = periodos[0]
+      const existentes = await supabase.from('rrhh_cierres_salariales').select('finiquito_id')
+        .eq('empleado_id', doc.empleado_id).eq('periodo_id', periodo.id).limit(1)
+      if (existentes.error) throw new Error(existentes.error.message)
+      if (existentes.data?.length) {
+        await cargarDatos()
+        setMensaje('Esta quincena ya tiene un cierre salarial registrado. No se registró otro pago.')
+        return
+      }
+      const fichas = await supabase.from('rrhh_planilla_empleado').select('id')
+        .eq('empleado_id', doc.empleado_id).eq('periodo_id', periodo.id).limit(1)
+      if (fichas.error) throw new Error(fichas.error.message)
+      if (fichas.data?.length) {
+        setMensaje('Ya existe una ficha de esta quincena. Revisa la ficha antes de registrar el cierre; no se modificó ningún registro.')
+        return
+      }
+      const fecha = window.prompt('Fecha efectiva en que se pagó el salario (AAAA-MM-DD). Ingresa la fecha real, no la fecha de emisión del documento.', '')
+      if (fecha === null) return
+      const pago = fecha.trim()
+      const parsed = new Date(`${pago}T00:00:00Z`)
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(pago) || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== pago || pago > todayISO() || pago < doc.fecha_ingreso) {
+        setMensaje('Ingresa una fecha de pago válida, no futura y no anterior al ingreso.')
+        return
+      }
+      if (!window.confirm(`¿Confirmas que ${doc.nombre_empleado} recibió el salario COMPLETO de todos los días trabajados en la quincena ${fechaNormal(periodo.fecha_inicio)} a ${fechaNormal(periodo.fecha_fin)}, mediante el documento #${doc.id} por ${money(doc.monto_total)}, con fecha de pago ${fechaNormal(pago)}?\n\nSolo confirma si ya no queda salario pendiente de esa quincena. Se excluirá de Planillas. No se generará otro pago.`)) return
+      const res = await supabase.rpc('rrhh_confirmar_cierre_salarial', {
+        p_finiquito_id: doc.id,
+        p_revision: doc.updated_at,
+        p_periodo_id: periodo.id,
+        p_fecha_pago: pago,
+        p_salario_completo: true,
+      })
+      if (res.error) throw new Error(res.error.message)
+      if (Number(res.data?.finiquito_id) !== doc.id || Number(res.data?.periodo_id) !== periodo.id || Number(res.data?.empleado_id) !== doc.empleado_id) throw new Error('Respuesta sin cierre verificable')
+      // Reflejar el éxito confirmado aun si la consulta posterior falla.
+      setCierres(prev => [...prev.filter(c => c.empleado_id !== doc.empleado_id || c.periodo_id !== periodo.id), { empleado_id: doc.empleado_id, periodo_id: periodo.id, finiquito_id: doc.id, fecha_pago: pago }])
+      const datos = await cargarDatos()
+      setMensaje(datos ? 'Salario pagado registrado. El empleado ya no se incluirá en la planilla de esa quincena al recargarla.' : 'El servidor confirmó el cierre salarial. Actualiza los datos antes de realizar otra operación; no repitas el registro.')
+    } catch (err) {
+      setDatosListos(false)
+      setMensaje(`No se pudo confirmar el cierre: ${err instanceof Error ? err.message : String(err)}. Actualiza antes de volver a intentar.`)
+    } finally {
+      setSaving(false)
+      enOperacion.current = false
+    }
+  }
+
   const anularDocumento = async (doc: Finiquito) => {
     if (!datosListos || loading || enOperacion.current || doc.estado === 'ANULADO') return
+    if (cierrePorDocumento(doc)) {
+      setMensaje('Este documento respalda un cierre salarial y no puede anularse sin revisar primero el pago registrado.')
+      return
+    }
     const empleado = empleadosMap.get(doc.empleado_id)
     if (!empleado?.updated_at || !doc.updated_at) {
       setMensaje('No se pudo verificar la revisión. Actualiza los registros.')
@@ -1029,6 +1133,7 @@ export default function RrhhFiniquitosPage() {
           </div>
 
           <h2 className="font-semibold mb-3">Finiquitos registrados</h2>
+          {errorCierres && <p className="text-xs text-red-700 mb-2">{errorCierres}</p>}
           <div className="border rounded overflow-auto max-h-[420px]">
             <table className="w-full text-sm border-collapse">
               <thead className="bg-slate-200 sticky top-0">
@@ -1046,7 +1151,15 @@ export default function RrhhFiniquitosPage() {
                     <td className="border p-2">{fechaNormal(finiquito.fecha_salida)}</td>
                     <td className="border p-2">{finiquito.nombre_empleado}</td>
                     <td className="border p-2 text-right">{money(finiquito.monto_total)}</td>
-                    <td className="border p-2">{finiquito.estado}</td>
+                    <td className="border p-2">
+                      {finiquito.estado}
+                      {cierrePorDocumento(finiquito) && (
+                        <div className="text-xs text-emerald-700 font-semibold mt-1">
+                          Salario pagado
+                          <div className="font-normal">{cierrePorDocumento(finiquito)?.fecha_pago ? fechaNormal(cierrePorDocumento(finiquito)!.fecha_pago!) : 'Fecha de pago no registrada'}</div>
+                        </div>
+                      )}
+                    </td>
                     <td className="border p-2">
                       <div className="flex flex-wrap gap-2">
                         <button
@@ -1065,7 +1178,12 @@ export default function RrhhFiniquitosPage() {
                         >
                           PDF
                         </button>
-                        {finiquito.estado !== 'ANULADO' && (
+                        {puedeCerrarSalario(finiquito) && !cierrePorDocumento(finiquito) && (
+                          <button type="button" onClick={() => void confirmarSalarioPagado(finiquito)} disabled={saving || loading || !datosListos || Boolean(errorCierres)} className="px-2 py-1 rounded bg-emerald-600 text-white disabled:bg-slate-400">
+                            Confirmar salario pagado
+                          </button>
+                        )}
+                        {finiquito.estado !== 'ANULADO' && !cierrePorDocumento(finiquito) && (
                           <button type="button" onClick={() => void anularDocumento(finiquito)} disabled={saving || loading || !datosListos} className="px-2 py-1 rounded bg-red-600 text-white disabled:bg-slate-400">
                             Anular
                           </button>
