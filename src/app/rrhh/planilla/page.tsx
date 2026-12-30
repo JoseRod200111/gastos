@@ -29,6 +29,14 @@ type Periodo = {
   estado: string
 }
 
+type DocumentoSalida = {
+  id: number
+  empleado_id: number
+  tipo_finiquito: string
+  fecha_salida: string
+  monto_total: number | string
+}
+
 type SaldoCliente = {
   cliente_id: number
   cliente: string | null
@@ -386,6 +394,7 @@ export default function RrhhPlanillaPage() {
   const [pagandoEmpleadoId, setPagandoEmpleadoId] = useState<number | null>(null)
   const [dirtyIds, setDirtyIds] = useState<number[]>([])
   const [anticiposDisponibles, setAnticiposDisponibles] = useState<Map<number, number>>(new Map())
+  const [documentosSalida, setDocumentosSalida] = useState<DocumentoSalida[]>([])
   const [periodoCargado, setPeriodoCargado] = useState('')
   const periodoSeleccionado = `${anio}-${mes}-${quincena}`
   const mismoPeriodo = periodoCargado === periodoSeleccionado
@@ -427,6 +436,36 @@ export default function RrhhPlanillaPage() {
       return matchTexto && matchEstado
     })
   }, [filas, busquedaEmpleado, estadoFiltro])
+
+  const documentosPorEmpleado = useMemo(() => {
+    const map = new Map<number, DocumentoSalida[]>()
+    for (const doc of documentosSalida) {
+      const id = Number(doc.empleado_id)
+      map.set(id, [...(map.get(id) || []), doc])
+    }
+    return map
+  }, [documentosSalida])
+
+  const filasConDocumento = useMemo(() => filas.filter(row =>
+    row.estado === 'PENDIENTE' && documentosPorEmpleado.has(row.empleado_id)
+  ), [filas, documentosPorEmpleado])
+
+  // Un documento emitido es una alerta de posible solapamiento, no prueba de pago.
+  const consultarDocumentosSalida = async (ids: number[]): Promise<DocumentoSalida[]> => {
+    if (ids.length === 0) return []
+    // Incluir el último día calendario (también el 31) sin cambiar el cálculo salarial.
+    const fin = quincena === '1' ? fechas.fechaFin : monthISO(Number(anio), Number(mes), lastDayOfMonth(Number(anio), Number(mes)))
+    const { data, error } = await supabase
+      .from('rrhh_finiquitos')
+      .select('id,empleado_id,tipo_finiquito,fecha_salida,monto_total')
+      .eq('estado', 'EMITIDO')
+      .in('empleado_id', ids)
+      .gte('fecha_salida', fechas.fechaInicio)
+      .lte('fecha_salida', fin)
+      .order('id', { ascending: true })
+    if (error) throw new Error(`No se pudo verificar los documentos de salida: ${error.message}`)
+    return (data || []) as DocumentoSalida[]
+  }
 
   const cargarCatalogos = async () => {
     setMensaje('')
@@ -682,6 +721,7 @@ export default function RrhhPlanillaPage() {
     setFilas([])
     setDirtyIds([])
     setCuotasPrestamoPorEmpleado({})
+    setDocumentosSalida([])
     setAnticiposDisponibles(new Map())
 
     try {
@@ -695,6 +735,7 @@ export default function RrhhPlanillaPage() {
         return
       }
 
+      setDocumentosSalida(await consultarDocumentosSalida(empleadosList.map(e => e.id)))
       const p = await obtenerPeriodoSoloLectura()
       const { data, error } = p
         ? await supabase
@@ -1070,19 +1111,23 @@ export default function RrhhPlanillaPage() {
       return
     }
 
-    if (
-      !window.confirm(
-        `¿Confirmas que el salario de ${row.codigo} - ${row.nombre} YA FUE ENTREGADO el ${row.fecha_pago}?\n` +
-        `Líquido: ${money(row.liquido_pagar)}. Esta acción aplicará anticipos y cuotas y no se puede deshacer desde esta pantalla.`
-      )
-    ) {
-      return
-    }
-
+    if (pagandoEmpleadoId !== null || saving || loading) return
     setPagandoEmpleadoId(row.empleado_id)
     setMensaje('')
 
     try {
+      // Volver a consultar justo antes del pago, aunque la pantalla ya estuviera abierta.
+      const docs = await consultarDocumentosSalida([row.empleado_id])
+      setDocumentosSalida(prev => [...prev.filter(d => Number(d.empleado_id) !== row.empleado_id), ...docs])
+      const aviso = docs.length > 0
+        ? `ATENCIÓN: hay documentos emitidos con salida en esta quincena:\n${docs.map(d => `#${d.id} — ${d.tipo_finiquito}, salida ${d.fecha_salida}, ${money(d.monto_total)}`).join('\n')}\n` +
+          'Un documento emitido no demuestra que se haya pagado. Comprueba que el salario de esta ficha no esté cubierto por esos documentos. Si ya fue pagado por otra vía o no puedes comprobarlo, cancela. Si hay un saldo parcial, corrige y guarda primero la ficha.\n\n'
+        : ''
+      if (!window.confirm(aviso +
+        `¿Confirmas que el salario de ${row.codigo} - ${row.nombre} YA FUE ENTREGADO el ${row.fecha_pago}?\n` +
+        `Líquido: ${money(row.liquido_pagar)}. Esta acción aplicará anticipos y cuotas y no se puede deshacer desde esta pantalla.`
+      )) return
+
       const { error } = await supabase.rpc(
         'rrhh_confirmar_pago_ficha_con_arrastre',
         {
@@ -1606,6 +1651,14 @@ export default function RrhhPlanillaPage() {
         </div>
       </section>
 
+      {mismoPeriodo && filasConDocumento.length > 0 && (
+        <div className="mb-3 border border-amber-500 rounded p-3 bg-amber-50 text-sm text-amber-900">
+          <strong>Revisar pago antes de confirmar: </strong>
+          {filasConDocumento.map(row => row.codigo).join(', ')}.
+          Hay documentos de salida emitidos en esta quincena. Sus fichas siguen incluidas en el líquido calculado hasta verificar qué salario está pendiente. No pagar dos veces.
+        </div>
+      )}
+
       <section className="border rounded-lg p-3 bg-white mb-3">
         <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
           <label className="text-sm md:col-span-2">
@@ -1713,6 +1766,17 @@ export default function RrhhPlanillaPage() {
                     {row.codigo}
                   </div>
                   <div>{row.nombre}</div>
+
+                  {row.estado === 'PENDIENTE' && documentosPorEmpleado.has(row.empleado_id) && (
+                    <div className="mt-1 text-[11px] text-amber-800">
+                      <div className="font-semibold">Revisar pago por finiquito / recibo</div>
+                      {documentosPorEmpleado.get(row.empleado_id)?.map(d => (
+                        <div key={d.id}>Doc. #{d.id}: {money(d.monto_total)} · salida {d.fecha_salida}</div>
+                      ))}
+                      <div>Emisión no confirma pago.</div>
+                      <Link href="/rrhh/finiquitos" className="text-blue-700 underline">Consultar documentos</Link>
+                    </div>
+                  )}
 
                   {!row.cliente_id && (
                     <div className="mt-1 text-[11px] text-amber-800">
