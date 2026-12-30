@@ -8,7 +8,7 @@ type Empleado = { id: number; codigo: string; nombre_completo: string; cliente_i
 type Periodo = { id: number; anio: number; mes: number; quincena: number; fecha_inicio: string; fecha_fin: string; estado: string }
 type Cliente = { id: number; nombre: string }
 type Saldo = { cliente_id: number; cliente: string | null; saldo_ventas: number; saldo_granja: number; saldo_total: number }
-type Anticipo = { id: number; empleado_id: number; erogacion_id: number | null; fecha: string; monto: number; periodo_id: number | null; estado: string; observaciones: string | null }
+type Anticipo = { id: number; empleado_id: number; erogacion_id: number | null; fecha: string; monto: number; periodo_id: number | null; estado: string; observaciones: string | null; saldo: number; abonado_registrado: number; estado_control: string }
 type Aplicacion = { id: number; anticipo_id: number; ficha_id: number; monto: number; fecha_aplicacion: string; origen: string }
 type Prestamo = { id: number; fecha: string; monto_total: number; estado: string; numero_cuotas: number; observaciones: string | null }
 type CuotaPrestamo = { id: number; prestamo_id: number; numero_cuota: number; periodo_id: number | null; monto: number; estado: string }
@@ -18,6 +18,11 @@ type Ficha = { id: number; periodo_id: number; estado: string; fecha_pago: strin
 type Venta = { id: number; fecha: string; cliente_id: number | null }
 type DetalleVenta = { id: number; venta_id: number; concepto: string; importe: number }
 type PagoVenta = { id: number; venta_id: number | null; fecha: string; monto: number; observaciones: string | null }
+
+type ControlCuota = { tipo: string; cuota_id: number; deuda_id: number; saldo_habilitado: number; abonado_con_traza: number; clasificacion: string }
+type CreditoVenta = { venta_id: number; credito: number; saldo: number }
+type VentaGranja = { id: number; fecha: string; cantidad: number; total: number; pagado: number; deuda: number }
+type AbonoPrestamo = { movimiento_id: number; prestamo_id: number; numero_cuota: number; abono_fecha: string; monto_abonado: number; periodo_id: number; planilla_id: number }
 
 type Movimiento = {
   fecha: string
@@ -41,9 +46,13 @@ type Datos = {
   ventas: Venta[]
   detalles: DetalleVenta[]
   pagos: PagoVenta[]
+  control: ControlCuota[]
+  creditos: CreditoVenta[]
+  granja: VentaGranja[]
+  abonosPrestamo: AbonoPrestamo[]
 }
 
-const vacios: Datos = { anticipos: [], aplicaciones: [], prestamos: [], cuotasPrestamo: [], descuentos: [], cuotasVenta: [], fichas: [], ventas: [], detalles: [], pagos: [] }
+const vacios: Datos = { anticipos: [], aplicaciones: [], prestamos: [], cuotasPrestamo: [], descuentos: [], cuotasVenta: [], fichas: [], ventas: [], detalles: [], pagos: [], control: [], creditos: [], granja: [], abonosPrestamo: [] }
 const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : 0 }
 const fmt = (v: unknown) => `Q${num(v).toLocaleString('es-GT', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 const fechaFmt = (v?: string | null) => v ? `${v.slice(8, 10)}/${v.slice(5, 7)}/${v.slice(0, 4)}` : 'Sin fecha registrada'
@@ -75,6 +84,8 @@ export default function EstadoCuentaRRHHPage() {
   const [tipo, setTipo] = useState('TODOS')
   const [datos, setDatos] = useState<Datos>(vacios)
   const [cargando, setCargando] = useState(false)
+  const [cargadoId, setCargadoId] = useState<number | null>(null)
+  const [recarga, setRecarga] = useState(0)
   const [error, setError] = useState('')
   const [avisoGeneral, setAvisoGeneral] = useState('')
   const [pendientesPorEmpleado, setPendientesPorEmpleado] = useState<Map<number, number>>(new Map())
@@ -91,6 +102,7 @@ export default function EstadoCuentaRRHHPage() {
     let vigente = true
     const cargar = async () => {
       try {
+        if (vigente) setAvisoGeneral('')
         const [resEmp, resPer, resSal, resCuotas, resClientes] = await Promise.all([
           supabase.from('rrhh_empleados').select('id,codigo,nombre_completo,cliente_id,estado').order('nombre_completo'),
           supabase.from('rrhh_periodos_planilla').select('id,anio,mes,quincena,fecha_inicio,fecha_fin,estado'),
@@ -101,7 +113,7 @@ export default function EstadoCuentaRRHHPage() {
         for (const [nombre, res] of [['empleados', resEmp], ['periodos', resPer], ['saldos', resSal], ['cuotas', resCuotas], ['clientes', resClientes]] as const) {
           if (res.error) throw new Error(`No se pudieron consultar ${nombre}: ${res.error.message}`)
         }
-        if ((resEmp.data || []).length >= 1000 || (resCuotas.data || []).length >= 1000 || (resClientes.data || []).length >= 1000) throw new Error('La consulta general alcanzó el límite de 1000 registros. No se mostrarán resultados incompletos; habrá que agregar paginación.')
+        if ((resEmp.data || []).length >= 1000 || (resCuotas.data || []).length >= 1000 || (resClientes.data || []).length >= 1000 || (resSal.data || []).length >= 1000 || (resPer.data || []).length >= 1000) throw new Error('La consulta general alcanzó el límite de 1000 registros. No se mostrarán resultados incompletos; habrá que agregar paginación.')
         const m = new Map<number, number>()
         ;((resCuotas.data || []) as unknown[]).forEach((item) => {
           const r = item as { monto: number; rrhh_descuentos_ventas?: { empleado_id: number } | { empleado_id: number }[] }
@@ -116,7 +128,7 @@ export default function EstadoCuentaRRHHPage() {
           setClientes((resClientes.data || []) as Cliente[])
           setPendientesPorEmpleado(m)
           const initial = new URLSearchParams(window.location.search).get('empleado_id')
-          setEmpleadoId((actual) => actual || (initial && lista.some((e) => String(e.id) === initial) ? initial : String(lista[0]?.id || '')))
+          setEmpleadoId((actual) => actual || (initial && lista.some((e) => String(e.id) === initial) ? initial : String(lista.find((e) => e.estado === 'ACTIVO')?.id || lista[0]?.id || '')))
         }
       } catch (err) {
         if (vigente) setAvisoGeneral(err instanceof Error ? err.message : 'No se pudo consultar el resumen de RRHH.')
@@ -124,19 +136,20 @@ export default function EstadoCuentaRRHHPage() {
     }
     void cargar()
     return () => { vigente = false }
-  }, [])
+  }, [recarga])
 
   useEffect(() => {
     if (!empleado) { setDatos(vacios); return }
     let vigente = true
     const cargar = async () => {
       setError('')
+      setCargadoId(null)
       setCargando(true)
       setDatos(vacios)
       try {
         const id = empleado.id
         const [a, p, d, f, v] = await Promise.all([
-          supabase.from('rrhh_anticipos').select('id,empleado_id,erogacion_id,fecha,monto,periodo_id,estado,observaciones').eq('empleado_id', id).order('fecha', { ascending: false }),
+          supabase.from('rrhh_v_anticipos_control').select('id,empleado_id,erogacion_id,fecha,monto,periodo_id,estado,observaciones,saldo,abonado_registrado,estado_control').eq('empleado_id', id).order('fecha', { ascending: false }),
           supabase.from('rrhh_prestamos').select('id,fecha,monto_total,estado,numero_cuotas,observaciones').eq('empleado_id', id),
           supabase.from('rrhh_descuentos_ventas').select('id,fecha,cliente_id,modulo,monto_total,estado,observaciones,referencia_id,referencia_tabla').eq('empleado_id', id),
           supabase.from('rrhh_planilla_empleado').select('id,periodo_id,estado,fecha_pago,anticipos,prestamos,descuentos_ventas,liquido_pagar').eq('empleado_id', id),
@@ -162,7 +175,7 @@ export default function EstadoCuentaRRHHPage() {
           }
           return lotes
         }
-        const [ap, cp, cv, det, pag] = await Promise.all([
+        const [ap, cp, cv, det, pag, control, creditos, granja, abonosPrestamo] = await Promise.all([
           consultarHijos('rrhh_anticipo_aplicaciones', 'id,anticipo_id,ficha_id,monto,fecha_aplicacion,origen', 'anticipo_id', listaA.map((r) => r.id)),
           consultarHijos('rrhh_prestamo_cuotas', 'id,prestamo_id,numero_cuota,periodo_id,monto,estado', 'prestamo_id', listaP.map((r) => r.id)),
           consultarHijos('rrhh_descuentos_ventas_cuotas', 'id,descuento_id,numero_cuota,periodo_id,monto,estado,aplicado_en,aplicado_monto_ventas,aplicado_monto_granja', 'descuento_id', listaD.map((r) => r.id)),
@@ -173,60 +186,81 @@ export default function EstadoCuentaRRHHPage() {
             if ((r.data || []).length >= 1000) throw new Error('Hay demasiados pagos de ventas. El informe evita mostrar datos incompletos.')
             return (r.data || []) as PagoVenta[]
           })() : Promise.resolve([] as PagoVenta[]),
+          supabase.rpc('rrhh_cuotas_saldos_control').eq('empleado_id', id),
+          empleado.cliente_id ? supabase.from('rrhh_v_saldo_credito_por_venta').select('venta_id,credito,saldo').eq('cliente_id', empleado.cliente_id) : Promise.resolve({ data: [], error: null }),
+          empleado.cliente_id ? supabase.from('granja_ventas_cerdos').select('id,fecha,cantidad,total,pagado,deuda').eq('cliente_id', empleado.cliente_id) : Promise.resolve({ data: [], error: null }),
+          supabase.rpc('rrhh_reporte_abonos_prestamos').eq('empleado_id', id),
         ])
-        if (vigente) setDatos({
+        for (const [nombre, res] of [['control de cuotas', control], ['crédito por venta', creditos], ['ventas de cerdos', granja], ['abonos de préstamos', abonosPrestamo]] as const) {
+          if (res.error) throw new Error(`Error en ${nombre}: ${res.error.message}`)
+          if ((res.data || []).length >= 1000) throw new Error(`Consulta de ${nombre} incompleta; requiere paginación.`)
+        }
+        const controles = (control.data || []) as ControlCuota[]
+        if (controles.length !== cp.length + cv.length) throw new Error('El control de cuotas no coincide con las cuotas registradas. Actualiza antes de consultar el saldo.')
+        if (vigente) { setDatos({
           anticipos: listaA, aplicaciones: ap as Aplicacion[], prestamos: listaP, cuotasPrestamo: cp as CuotaPrestamo[],
           descuentos: listaD, cuotasVenta: cv as CuotaVenta[], fichas: (f.data || []) as Ficha[],
           ventas: listaV, detalles: det as DetalleVenta[], pagos: pag as PagoVenta[],
-        })
+          control: controles, creditos: (creditos.data || []) as CreditoVenta[], granja: (granja.data || []) as VentaGranja[], abonosPrestamo: (abonosPrestamo.data || []) as AbonoPrestamo[],
+        }); setCargadoId(id) }
       } catch (err) {
         if (vigente) setError(err instanceof Error ? err.message : 'No se pudo cargar el estado de cuenta.')
       } finally { if (vigente) setCargando(false) }
     }
     void cargar()
     return () => { vigente = false }
-  }, [empleado])
+  }, [empleado, recarga])
 
   const resumen = useMemo(() => {
     const anticiposValidos = datos.anticipos.filter((a) => a.estado !== 'ANULADO')
     const anticipoEntregado = redondear(anticiposValidos.reduce((s, a) => s + num(a.monto), 0))
-    const anticipoRecuperado = redondear(datos.aplicaciones.reduce((s, a) => s + num(a.monto), 0))
+    const anticipoRecuperado = redondear(anticiposValidos.reduce((s, a) => s + num(a.abonado_registrado), 0))
     const prestamosActivos = datos.prestamos.filter((p) => p.estado !== 'ANULADO')
     const prestamoOriginal = redondear(prestamosActivos.reduce((s, p) => s + num(p.monto_total), 0))
-    const prestamoCuotasPendientes = redondear(datos.cuotasPrestamo.filter((c) => c.estado === 'PENDIENTE').reduce((s, c) => s + num(c.monto), 0))
+    const prestamoCuotasPendientes = redondear(datos.control.filter((c) => c.tipo === 'PRESTAMO').reduce((s, c) => s + num(c.saldo_habilitado), 0))
+    const cuotasVentasHabilitadas = redondear(datos.control.filter((c) => c.tipo === 'VENTA_EMPLEADO').reduce((s,c) => s + num(c.saldo_habilitado), 0))
     const cuotasVentas = redondear(datos.cuotasVenta.filter((c) => c.estado === 'PENDIENTE' && datos.descuentos.some((d) => d.id === c.descuento_id && d.estado === 'PENDIENTE')).reduce((s, c) => s + num(c.monto), 0))
-    return { anticipoEntregado, anticipoRecuperado, anticipoSaldo: redondear(anticipoEntregado - anticipoRecuperado), prestamoOriginal, prestamoCuotasPendientes, cuotasVentas }
+    return { anticipoEntregado, anticipoRecuperado, anticipoSaldo: redondear(anticiposValidos.reduce((s,a) => s + num(a.saldo), 0)), prestamoOriginal, prestamoCuotasPendientes, cuotasVentas, cuotasVentasHabilitadas }
   }, [datos])
 
   const movimientos = useMemo(() => {
     const lista: Movimiento[] = []
     for (const a of datos.anticipos) {
-      const abonado = datos.aplicaciones.filter((ap) => ap.anticipo_id === a.id).reduce((s, ap) => s + num(ap.monto), 0)
-      lista.push({ fecha: a.fecha, tipo: 'Entrega de anticipo', referencia: `Anticipo #${a.id}${a.erogacion_id ? ` / Erog. #${a.erogacion_id}` : ''}`, descripcion: a.observaciones || 'Dinero entregado al empleado', monto: a.monto, estado: `${a.estado} · saldo ${fmt(Math.max(0, num(a.monto) - abonado))}`, periodo: nombrePeriodo(a.periodo_id), observacion: 'La fecha de entrega no determina por sí sola la quincena de recuperación.' })
+      const abonado = num(a.abonado_registrado)
+      lista.push({ fecha: a.fecha, tipo: 'Entrega de anticipo', referencia: `Anticipo #${a.id}${a.erogacion_id ? ` / Erog. #${a.erogacion_id}` : ''}`, descripcion: a.observaciones || 'Dinero entregado al empleado', monto: a.monto, estado: `${a.estado} · abonado ${fmt(abonado)} · saldo ${fmt(a.saldo)}`, periodo: nombrePeriodo(a.periodo_id), observacion: 'La fecha de entrega no determina por sí sola la quincena de recuperación.' })
     }
     for (const a of datos.aplicaciones) {
       const ficha = datos.fichas.find((f) => f.id === a.ficha_id)
+      if (ficha?.estado !== 'PAGADO') continue
       lista.push({ fecha: a.fecha_aplicacion, tipo: 'Recuperación de anticipo', referencia: `Anticipo #${a.anticipo_id} / Ficha #${a.ficha_id}`, descripcion: `Origen: ${a.origen}`, monto: -num(a.monto), estado: ficha ? `Ficha ${ficha.estado}` : 'Ficha no encontrada', periodo: ficha ? nombrePeriodo(ficha.periodo_id) : 'Sin período', observacion: 'Fecha de aplicación registrada, no necesariamente fecha de entrega del anticipo.' })
     }
     for (const p of datos.prestamos) {
-      const pendiente = datos.cuotasPrestamo.filter((c) => c.prestamo_id === p.id && c.estado === 'PENDIENTE').reduce((s, c) => s + num(c.monto), 0)
+      const pendiente = datos.control.filter((c) => c.tipo === 'PRESTAMO' && Number(c.deuda_id) === Number(p.id)).reduce((s, c) => s + num(c.saldo_habilitado), 0)
       lista.push({ fecha: p.fecha, tipo: 'Préstamo', referencia: `Préstamo #${p.id}`, descripcion: p.observaciones || `${p.numero_cuotas} cuotas`, monto: p.monto_total, estado: `${p.estado} · cuotas pendientes ${fmt(pendiente)}`, periodo: 'Según calendario de cuotas' })
     }
     for (const c of datos.cuotasPrestamo) {
-      lista.push({ fecha: '', tipo: 'Cuota de préstamo', referencia: `Préstamo #${c.prestamo_id} / Cuota #${c.numero_cuota}`, descripcion: 'Recuperación programada del préstamo', monto: c.monto, estado: c.estado, periodo: nombrePeriodo(c.periodo_id), observacion: 'Esta tabla no guarda la fecha exacta de cobro: APLICADA no prueba por sí solo cuándo se pagó el salario.' })
+      const control = datos.control.find((x) => x.tipo === 'PRESTAMO' && Number(x.cuota_id) === Number(c.id))
+      lista.push({ fecha: '', tipo: 'Cuota de préstamo', referencia: `Préstamo #${c.prestamo_id} / Cuota #${c.numero_cuota}`, descripcion: 'Recuperación programada del préstamo', monto: c.monto, estado: `${c.estado} · abonado ${fmt(control?.abonado_con_traza)} · por cobrar ${fmt(control?.saldo_habilitado)}`, periodo: nombrePeriodo(c.periodo_id), observacion: control?.clasificacion.includes('HISTORICA') ? 'Excluida del cobro automático.' : 'Cuota programada; no es un pago.' })
+    }
+    for (const a of datos.abonosPrestamo) {
+      lista.push({ fecha: a.abono_fecha, tipo: 'Abono de préstamo', referencia: `Préstamo #${a.prestamo_id} / Cuota #${a.numero_cuota}`, descripcion: `Ficha pagada #${a.planilla_id}`, monto: -num(a.monto_abonado), estado: 'Registrado', periodo: nombrePeriodo(a.periodo_id) })
     }
     for (const d of datos.descuentos) {
       lista.push({ fecha: d.fecha, tipo: 'Plan de descuento por venta', referencia: `Plan #${d.id}`, descripcion: d.observaciones || `Origen ${d.modulo}${d.referencia_id ? ` #${d.referencia_id}` : ''}`, monto: d.monto_total, estado: d.estado, periodo: 'Según calendario de cuotas', observacion: 'El plan de descuento NO es una nueva venta ni un préstamo adicional.' })
     }
     for (const c of datos.cuotasVenta) {
       const plan = datos.descuentos.find((d) => d.id === c.descuento_id)
-      lista.push({ fecha: c.aplicado_en?.slice(0, 10) || '', tipo: 'Cuota por venta', referencia: `Plan #${c.descuento_id} / Cuota #${c.numero_cuota}`, descripcion: `Fuente: ${plan?.modulo || 'Desconocida'}`, monto: c.monto, estado: c.estado, periodo: nombrePeriodo(c.periodo_id), observacion: c.estado === 'APLICADA' ? `Aplicación a ventas: ${fmt(c.aplicado_monto_ventas)}; granja: ${fmt(c.aplicado_monto_granja)}` : undefined })
+      const control = datos.control.find((x) => x.tipo === 'VENTA_EMPLEADO' && Number(x.cuota_id) === Number(c.id))
+      lista.push({ fecha: c.aplicado_en?.slice(0, 10) || '', tipo: 'Cuota por venta', referencia: `Plan #${c.descuento_id} / Cuota #${c.numero_cuota}`, descripcion: `Fuente: ${plan?.modulo || 'Desconocida'}`, monto: c.monto, estado: `${c.estado} · abonado ${fmt(control?.abonado_con_traza)} · por descontar ${fmt(control?.saldo_habilitado)}`, periodo: nombrePeriodo(c.periodo_id), observacion: control?.clasificacion.includes('HISTORICA') ? 'Excluida del cobro automático.' : 'Programación de una deuda existente.' })
     }
     for (const v of datos.ventas) {
       const detalles = datos.detalles.filter((d) => d.venta_id === v.id)
       const importe = detalles.reduce((s, d) => s + num(d.importe), 0)
-      const pagos = datos.pagos.filter((p) => p.venta_id === v.id).reduce((s, p) => s + num(p.monto), 0)
-      lista.push({ fecha: v.fecha, tipo: 'Venta a cliente/empleado', referencia: `Venta #${v.id}`, descripcion: detalles.map((d) => d.concepto).join('; ') || 'Sin detalles', monto: redondear(importe), estado: `Pagos vinculados ${fmt(pagos)} · diferencia ${fmt(Math.max(0, importe - pagos))}`, periodo: 'No es descuento automático', observacion: 'Pagos sin venta_id no pueden asignarse a esta venta; usar el saldo oficial del cliente para determinar deuda real.' })
+      const credito = datos.creditos.find((c) => Number(c.venta_id) === Number(v.id))
+      lista.push({ fecha: v.fecha, tipo: 'Venta a cliente/empleado', referencia: `Venta #${v.id}`, descripcion: detalles.map((d) => d.concepto).join('; ') || 'Sin detalles', monto: redondear(importe), estado: credito ? `Crédito ${fmt(credito.credito)} · saldo ${fmt(credito.saldo)}` : 'Sin crédito identificado', periodo: 'Según Ventas', observacion: 'Saldo según la consulta oficial de crédito, incluidos abonos generales.' })
+    }
+    for (const g of datos.granja) {
+      lista.push({ fecha: g.fecha, tipo: 'Venta de cerdos', referencia: `Granja #${g.id}`, descripcion: `${g.cantidad} cerdos`, monto: g.total, estado: `Pagado ${fmt(g.pagado)} · saldo ${fmt(g.deuda)}`, periodo: 'Según Granja' })
     }
     for (const p of datos.pagos) {
       lista.push({ fecha: p.fecha, tipo: 'Pago de venta', referencia: `Pago #${p.id}${p.venta_id ? ` / Venta #${p.venta_id}` : ' / Sin venta asignada'}`, descripcion: p.observaciones || 'Abono registrado en Ventas', monto: -num(p.monto), estado: 'Registrado', periodo: 'No corresponde necesariamente a una planilla' })
@@ -291,33 +325,38 @@ export default function EstadoCuentaRRHHPage() {
   if (saldo && resumen.cuotasVentas > num(saldo.saldo_total) + 0.009) alertas.push('Las cuotas programadas superan el saldo de cliente. Revisa las cuotas para evitar descuentos excesivos.')
   const fichasPagadas = datos.fichas.filter((f) => f.estado === 'PAGADO')
   if (fichasPagadas.some((f) => num(f.anticipos) > 0 && !datos.aplicaciones.some((a) => a.ficha_id === f.id))) alertas.push('Existe al menos una ficha PAGADA con anticipos descontados pero sin aplicaciones vinculadas. Puede haber historial inconsistente: no se modifica automáticamente.')
-  if (datos.pagos.some((p) => !p.venta_id)) alertas.push('Hay pagos de cliente sin venta_id; el saldo por cada venta no puede calcularse de forma exacta. El saldo oficial del cliente prevalece.')
+  const clienteCompartido = empleado?.cliente_id != null && empleados.some((e) => e.id !== empleado.id && e.cliente_id === empleado.cliente_id)
+  const totalConocido = redondear(resumen.anticipoSaldo + resumen.prestamoCuotasPendientes + num(saldo?.saldo_total))
 
   return <main className="mx-auto max-w-7xl p-6 text-slate-900">
     <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
       <div><h1 className="text-2xl font-bold">RRHH — Estado de cuenta de empleados</h1><p className="text-sm text-slate-600 mt-1">Ventas, préstamos, anticipos, cuotas y fichas; información de solo lectura.</p></div>
-      <Link href="/rrhh" className="rounded bg-slate-700 px-4 py-2 text-white text-sm">Volver a RRHH</Link>
+      <div className="flex gap-2"><button className="rounded bg-blue-700 px-4 py-2 text-white text-sm" onClick={() => { setAvisoGeneral(''); setCargadoId(null); setRecarga((v) => v+1) }}>Actualizar</button><Link href="/rrhh" className="rounded bg-slate-700 px-4 py-2 text-white text-sm">Volver a RRHH</Link></div>
     </div>
     {avisoGeneral && <p role="alert" className="border border-red-400 p-3 mb-4 text-red-800">{avisoGeneral}</p>}
     <section className="border rounded-lg bg-white p-4 mb-5">
       <h2 className="font-semibold mb-3">Buscar y seleccionar empleado</h2>
       <div className="flex flex-col md:flex-row gap-3">
         <input className="border rounded p-2 flex-1" placeholder="Código o nombre" value={busqueda} onChange={(e) => setBusqueda(e.target.value)} />
-        <select className="border rounded p-2 md:w-96" value={empleadoId} onChange={(e) => setEmpleadoId(e.target.value)}><option value="">Selecciona empleado</option>{empleadosFiltrados.map((e) => <option key={e.id} value={String(e.id)}>{e.codigo} — {e.nombre_completo}</option>)}</select>
+        <select className="border rounded p-2 md:w-96" value={empleadoId} onChange={(e) => setEmpleadoId(e.target.value)}><option value="">Selecciona empleado</option>{empleadosFiltrados.map((e) => <option key={e.id} value={String(e.id)}>{e.codigo} — {e.nombre_completo}{e.estado === 'BAJA' ? ' (Baja)' : ''}</option>)}</select>
       </div>
       {empleado && <p className="mt-3 text-sm">Cliente vinculado: <strong>{empleado.cliente_id ? `${saldo?.cliente || 'ID'} #${empleado.cliente_id}` : 'NINGUNO'}</strong> <Link className="underline text-blue-700 ml-3" href="/rrhh/empleados">Configurar empleado/cliente</Link></p>}
     </section>
-    <section className="border rounded-lg bg-white p-4 mb-5"><h2 className="font-semibold mb-2">Otros empleados con deudas sin recuperar o sin cliente vinculado ({alertasEmpleados.length})</h2>
+    <details className="border rounded-lg bg-white p-4 mb-5"><summary className="font-semibold cursor-pointer mb-2">Otros empleados con deudas sin recuperar o sin cliente vinculado ({alertasEmpleados.length})</summary>
       <p className="text-xs text-slate-600 mb-3">Comparación orientativa: deuda actual del cliente frente a cuotas pendientes. Puede incluir otros saldos y no significa que todas las ventas deban descontarse en esta quincena.</p>
       <div className="max-h-44 overflow-auto flex flex-wrap gap-2">{alertasEmpleados.map((e) => <button key={e.id} className="text-left border rounded px-3 py-2 text-sm hover:bg-slate-100" onClick={() => { setEmpleadoId(String(e.id)); setBusqueda('') }}>{e.codigo}: {e.nombre_completo} — {e.cliente_id ? `deuda ${fmt(e.deuda)} / cuotas ${fmt(e.programado)}` : 'sin cliente'}</button>)}{!alertasEmpleados.length && <span className="text-sm">No hay diferencias evidentes en el resumen consultado.</span>}</div>
-    </section>
+    </details>
     {cargando && <p className="mb-4">Cargando información financiera…</p>}
     {error && <p role="alert" className="border border-red-400 p-3 mb-4 text-red-800">{error}</p>}
-    {!cargando && empleado && !error && <>
+    {!cargando && empleado && cargadoId === empleado.id && !error && !avisoGeneral && <>
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-4">
-        {[['Anticipos entregados', resumen.anticipoEntregado], ['Anticipos recuperados', resumen.anticipoRecuperado], ['Anticipos pendientes', resumen.anticipoSaldo], ['Cuotas préstamos pendientes', resumen.prestamoCuotasPendientes], ['Saldo cliente (Ventas + Granja)', saldo?.saldo_total || 0]].map(([nombre, monto]) => <div key={String(nombre)} className="border bg-white rounded p-3"><p className="text-xs text-slate-600">{nombre}</p><p className="font-bold text-lg mt-1">{fmt(monto)}</p></div>)}
+        {[['Anticipos pendientes', resumen.anticipoSaldo], ['Préstamos por cobrar', resumen.prestamoCuotasPendientes], ['Ventas regulares', saldo?.saldo_ventas ?? null], ['Ventas de cerdos', saldo?.saldo_granja ?? null], ['Total pendiente registrado', clienteCompartido || !saldo ? null : totalConocido]].map(([nombre, monto]) => <div key={String(nombre)} className="border bg-white rounded p-3"><p className="text-xs text-slate-600">{nombre}</p><p className="font-bold text-lg mt-1">{monto === null ? '—' : fmt(monto)}</p></div>)}
       </div>
-      <p className="text-sm text-slate-600 mb-4">Cuotas de ventas pendientes programadas: <strong>{fmt(resumen.cuotasVentas)}</strong>. El saldo del cliente ya incluye sus ventas: no se suma otra vez como préstamo.</p>
+      {clienteCompartido && <p role="alert" className="border border-amber-500 p-3 text-sm mb-3">El cliente está vinculado a más de un empleado. No se atribuye su saldo al total individual hasta verificar la asociación.</p>}
+      <p className="text-xs text-slate-600 mb-3">El total incluye solo saldos habilitados y deuda de compras registrada. No representa el descuento de esta quincena. Sin cliente vinculado no se puede comprobar deuda de compras.</p>
+      <p className="text-sm text-slate-600 mb-4">Cuotas de ventas habilitadas para cobro: <strong>{fmt(resumen.cuotasVentasHabilitadas)}</strong>. La programación no se suma nuevamente al saldo de compras.</p>
+      <details className="border rounded-lg bg-white p-3 mb-4"><summary className="cursor-pointer font-semibold">Verificación de registros y vínculos</summary>
+      <p className="text-sm mb-2 mt-2">Total reservado en programaciones pendientes: {fmt(resumen.cuotasVentas)}. Incluye cuotas no habilitadas para cobro.</p>
       {posiblesClientes.length > 0 && <section className="border rounded bg-white p-3 mb-3"><h3 className="font-semibold mb-1">Posibles clientes que debes verificar</h3><p className="text-xs text-slate-600 mb-2">Solo sugerencias por parecido de nombre. No se modifica el cliente relacionado.</p>{posiblesClientes.map((c) => <p key={c.id} className="text-sm py-1">Cliente #{c.id} — {c.nombre} · saldo {fmt(saldos.find((s) => s.cliente_id === c.id)?.saldo_total || 0)}</p>)}</section>}
       {alertas.map((a, i) => <p key={i} className="border-l-4 border-amber-500 bg-amber-50 p-3 text-sm mb-2">{a}</p>)}
       <section className="border rounded-lg bg-white p-4 mt-4">
@@ -325,12 +364,13 @@ export default function EstadoCuentaRRHHPage() {
         <p className="text-xs text-slate-600 mb-3">Permite identificar diferencias como Q100 en una quincena y Q105 en otra, sin modificar ni dar por pagados los movimientos históricos.</p>
         <div className="overflow-auto"><table className="w-full min-w-[740px] text-sm"><thead><tr className="border-b bg-slate-100">{['Quincena','Ficha','Estado','Fecha de pago declarada','Anticipo descontado en ficha','Aplicaciones asociadas','Diferencia'].map((h) => <th key={h} className="px-3 py-2 text-left">{h}</th>)}</tr></thead><tbody>{[...datos.fichas].sort((a,b) => b.periodo_id-a.periodo_id).map((f) => {
           const aplicado = redondear(datos.aplicaciones.filter((a) => a.ficha_id === f.id).reduce((ac,a) => ac+num(a.monto), 0))
-          const diferencia = redondear(num(f.anticipos)-aplicado)
-          return <tr key={f.id} className={`border-b ${f.estado === 'PAGADO' && Math.abs(diferencia) > 0.009 ? 'bg-amber-50' : ''}`}><td className="px-3 py-2">{nombrePeriodo(f.periodo_id)}</td><td className="px-3 py-2">#{f.id}</td><td className="px-3 py-2">{f.estado}</td><td className="px-3 py-2">{fechaFmt(f.fecha_pago)}</td><td className="px-3 py-2">{fmt(f.anticipos)}</td><td className="px-3 py-2">{fmt(aplicado)}</td><td className="px-3 py-2">{fmt(diferencia)}</td></tr>
+          const diferencia = f.estado === 'PAGADO' ? redondear(num(f.anticipos)-aplicado) : 0
+          return <tr key={f.id} className={`border-b ${f.estado === 'PAGADO' && Math.abs(diferencia) > 0.009 ? 'bg-amber-50' : ''}`}><td className="px-3 py-2">{nombrePeriodo(f.periodo_id)}</td><td className="px-3 py-2">#{f.id}</td><td className="px-3 py-2">{f.estado}</td><td className="px-3 py-2">{fechaFmt(f.fecha_pago)}</td><td className="px-3 py-2">{fmt(f.anticipos)}</td><td className="px-3 py-2">{fmt(aplicado)}</td><td className="px-3 py-2">{f.estado === 'PAGADO' ? fmt(diferencia) : '—'}</td></tr>
         })}{!datos.fichas.length && <tr><td className="p-3" colSpan={7}>No hay fichas guardadas.</td></tr>}</tbody></table></div>
         <p className="text-xs text-slate-600 mt-2">La diferencia no demuestra por sí sola que faltó dinero: puede haber registros antiguos sin vínculo. Un estado PAGADO no sustituye la confirmación de entrega real del salario.</p>
       </section>
-      <div className="flex gap-2 flex-wrap my-5"><Link href="/rrhh/descuentos-ventas" className="bg-blue-700 text-white px-3 py-2 rounded text-sm">Programar descuento por venta</Link><Link href="/rrhh/prestamos" className="border px-3 py-2 rounded text-sm">Préstamos</Link><Link href="/rrhh/anticipos" className="border px-3 py-2 rounded text-sm">Anticipos</Link><Link href="/rrhh/planilla" className="border px-3 py-2 rounded text-sm">Planilla</Link></div>
+      </details>
+      <div className="flex gap-2 flex-wrap my-5"><Link href={`/rrhh/descuentos-ventas?empleado=${empleado.id}`} className="bg-blue-700 text-white px-3 py-2 rounded text-sm">Programar descuento por venta</Link><Link href="/rrhh/prestamos" className="border px-3 py-2 rounded text-sm">Préstamos</Link><Link href="/rrhh/anticipos" className="border px-3 py-2 rounded text-sm">Anticipos</Link><Link href="/rrhh/planilla" className="border px-3 py-2 rounded text-sm">Planilla</Link></div>
       <h2 className="text-lg font-semibold mt-6 mb-3">Historial de movimientos ({movimientosFiltrados.length} de {movimientos.length})</h2>
       <div className="flex flex-wrap items-end gap-3 mb-3"><label className="text-sm">Desde<input className="block border rounded p-2" type="date" value={desde} onChange={(e) => setDesde(e.target.value)} /></label><label className="text-sm">Hasta<input className="block border rounded p-2" type="date" value={hasta} onChange={(e) => setHasta(e.target.value)} /></label><label className="text-sm">Tipo<select className="block border rounded p-2" value={tipo} onChange={(e) => setTipo(e.target.value)}><option value="TODOS">Todos</option>{tiposDisponibles.map((t) => <option key={t} value={t}>{t}</option>)}</select></label><button className="border px-3 py-2 rounded text-sm" onClick={exportarCSV} disabled={movimientosFiltrados.length === 0}>Exportar CSV</button></div>
       <div className="border rounded-lg overflow-auto bg-white"><table className="w-full text-xs min-w-[1040px]"><thead className="bg-slate-100"><tr>{['Fecha del movimiento / pago','Tipo','Referencia','Detalle / explicación','Importe','Estado / saldo','Quincena de recuperación'].map((x) => <th key={x} className="text-left border-b px-3 py-2">{x}</th>)}</tr></thead><tbody>{movimientosFiltrados.map((m, i) => <tr key={`${m.tipo}-${m.referencia}-${i}`} className="border-t align-top"><td className="p-3 whitespace-nowrap">{fechaFmt(m.fecha)}</td><td className="p-3 font-semibold">{m.tipo}</td><td className="p-3">{m.referencia}</td><td className="p-3">{m.descripcion}{m.observacion && <p className="text-slate-500 mt-1">{m.observacion}</p>}</td><td className="p-3 whitespace-nowrap">{m.monto === null ? '—' : fmt(m.monto)}</td><td className="p-3">{m.estado}</td><td className="p-3">{m.periodo}</td></tr>)}{!movimientosFiltrados.length && <tr><td colSpan={7} className="p-4 text-center">Sin movimientos para este empleado.</td></tr>}</tbody></table></div>
