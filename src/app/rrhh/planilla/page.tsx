@@ -340,6 +340,7 @@ export default function RrhhPlanillaPage() {
   const resumen = useMemo(() => {
     return filas.reduce(
       (acc, row) => {
+        if (row.estado === 'ANULADO') return acc
         acc.devengado += row.total_devengado
         acc.descuentos += row.total_descuentos
         acc.liquido += row.liquido_pagar
@@ -1079,6 +1080,10 @@ export default function RrhhPlanillaPage() {
   }
 
   const imprimirFicha = async (row: PlanillaRow) => {
+    if (row.estado === 'ANULADO') {
+      alert('La ficha está anulada y no corresponde a un pago.')
+      return
+    }
     if (savingFichaEmpleadoId !== null || saving) return
 
     setSavingFichaEmpleadoId(row.empleado_id)
@@ -1345,7 +1350,7 @@ export default function RrhhPlanillaPage() {
         'Líquido',
         'Estado',
       ]],
-      body: filas.map((row) => [
+      body: filas.filter((row) => row.estado !== 'ANULADO').map((row) => [
         row.codigo,
         row.nombre,
         row.dias_trabajados,
@@ -1369,7 +1374,7 @@ export default function RrhhPlanillaPage() {
       { nombre: string; monto: number }
     >()
 
-    filas.forEach((row) => {
+    filas.filter((row) => row.estado !== 'ANULADO').forEach((row) => {
       const dist =
         distribucionesPorEmpleado.get(row.empleado_id) || []
 
@@ -1967,12 +1972,14 @@ export default function RrhhPlanillaPage() {
                       <div className="text-[10px] text-slate-600 mt-1">
                         Deuda: {money(row.saldo_cliente)}
                       </div>
-                      <Link
-                        href="/rrhh/descuentos-ventas"
-                        className="block mt-1 text-[10px] bg-red-600 text-white rounded px-2 py-1 text-center"
-                      >
-                        Programar
-                      </Link>
+                      {row.estado === 'PENDIENTE' && !saving && pagandoEmpleadoId === null && (
+                        <Link
+                          href={`/rrhh/descuentos-ventas?empleado=${row.empleado_id}`}
+                          className="block mt-1 text-[10px] bg-red-600 text-white rounded px-2 py-1 text-center"
+                        >
+                          Programar
+                        </Link>
+                      )}
                     </>
                   )}
                 </td>
@@ -2046,7 +2053,8 @@ export default function RrhhPlanillaPage() {
                       !mismoPeriodo ||
                       !row.id ||
                       dirtyIds.includes(row.empleado_id) ||
-                      savingFichaEmpleadoId === row.empleado_id
+                      savingFichaEmpleadoId === row.empleado_id ||
+                      row.estado === 'ANULADO'
                     }
                     className="bg-slate-700 hover:bg-slate-800 disabled:opacity-60 text-white rounded px-2 py-1 text-xs mb-1 w-full"
                     title="La descarga NO guarda cambios ni aplica descuentos. Guarda el borrador primero."
