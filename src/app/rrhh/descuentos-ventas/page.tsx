@@ -26,7 +26,9 @@ function fechaGT() {
 }
 function formularioInicial(empleado_id = ''): Formulario {
   const fecha = fechaGT()
-  let [anio, mes, dia] = fecha.split('-').map(Number)
+  const [anioActual, mesActual, dia] = fecha.split('-').map(Number)
+  let anio = anioActual
+  let mes = mesActual
   let quincena = dia <= 15 ? 1 : 2
   // El calendario de planilla usa 15/30; el día 31 comienza en el siguiente período disponible.
   if (dia === 31) { quincena = 1; if (mes === 12) { mes = 1; anio++ } else mes++ }
