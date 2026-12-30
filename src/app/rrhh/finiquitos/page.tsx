@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { jsPDF } from 'jspdf'
 import { supabase } from '@/lib/supabaseClient'
@@ -20,6 +20,7 @@ type Empleado = {
   salario_base: number
   empresa_id: number | null
   division_id: number | null
+  updated_at: string
 }
 
 type Finiquito = {
@@ -41,6 +42,7 @@ type Finiquito = {
   observaciones: string | null
   estado: 'BORRADOR' | 'EMITIDO' | 'ANULADO'
   created_at: string
+  updated_at: string
 }
 
 type FormState = {
@@ -64,10 +66,9 @@ type FormState = {
 }
 
 const todayISO = () => {
-  const d = new Date()
-  const month = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${d.getFullYear()}-${month}-${day}`
+  const partes = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Guatemala', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
+  const parte = (tipo: string) => partes.find(p => p.type === tipo)?.value || ''
+  return `${parte('year')}-${parte('month')}-${parte('day')}`
 }
 
 const emptyForm = (): FormState => ({
@@ -390,42 +391,84 @@ const buildFiniquitoPdf = (form: FormState) => {
   return doc
 }
 
+const formularioDesdeDocumento = (doc: Finiquito): FormState => ({
+  id: doc.id,
+  empleado_id: String(doc.empleado_id),
+  fecha_documento: doc.fecha_documento,
+  lugar: doc.lugar,
+  tipo_finiquito: doc.tipo_finiquito,
+  empresa_nombre: doc.empresa_nombre,
+  nombre_empleado: doc.nombre_empleado,
+  dpi: doc.dpi || '',
+  descripcion_personal: doc.descripcion_personal,
+  fecha_ingreso: doc.fecha_ingreso,
+  fecha_salida: doc.fecha_salida,
+  motivo_baja: doc.motivo_baja,
+  forma_pago: doc.forma_pago,
+  monto_total: String(doc.monto_total),
+  monto_letras: doc.monto_letras,
+  observaciones: doc.observaciones || '',
+  estado: doc.estado,
+})
+
 export default function RrhhFiniquitosPage() {
   const [empleados, setEmpleados] = useState<Empleado[]>([])
   const [finiquitos, setFiniquitos] = useState<Finiquito[]>([])
   const [form, setForm] = useState<FormState>(emptyForm())
   const [busqueda, setBusqueda] = useState('')
   const [estadoFiltro, setEstadoFiltro] = useState<'TODOS' | 'ACTIVO' | 'BAJA'>('ACTIVO')
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [datosListos, setDatosListos] = useState(false)
+  const [revisionEmpleado, setRevisionEmpleado] = useState<string | null>(null)
+  const [documentoOriginal, setDocumentoOriginal] = useState<Finiquito | null>(null)
+  const enOperacion = useRef(false)
+  const soloLectura = documentoOriginal !== null && documentoOriginal.estado !== 'BORRADOR'
   const [saving, setSaving] = useState(false)
   const [mensaje, setMensaje] = useState('')
 
   const cargarDatos = async () => {
     setLoading(true)
-    setMensaje('')
-
-    const [empleadosRes, finiquitosRes] = await Promise.all([
-      supabase
-        .from('rrhh_empleados')
-        .select('id,codigo,nombre_completo,dpi,nit,telefono,direccion,fecha_ingreso,fecha_baja,motivo_baja,estado,salario_base,empresa_id,division_id')
-        .order('nombre_completo', { ascending: true }),
-      supabase
-        .from('rrhh_finiquitos')
-        .select('id,empleado_id,fecha_documento,lugar,tipo_finiquito,empresa_nombre,nombre_empleado,dpi,descripcion_personal,fecha_ingreso,fecha_salida,motivo_baja,forma_pago,monto_total,monto_letras,observaciones,estado,created_at')
-        .order('created_at', { ascending: false }),
-    ])
-
-    if (empleadosRes.error) setMensaje(`Error cargando empleados: ${empleadosRes.error.message}`)
-    if (finiquitosRes.error) setMensaje(`Error cargando finiquitos: ${finiquitosRes.error.message}`)
-
-    setEmpleados((empleadosRes.data || []) as Empleado[])
-    setFiniquitos((finiquitosRes.data || []) as Finiquito[])
-    setLoading(false)
+    setDatosListos(false)
+    try {
+      const [empleadosRes, finiquitosRes] = await Promise.all([
+        supabase.from('rrhh_empleados')
+          .select('id,codigo,nombre_completo,dpi,nit,telefono,direccion,fecha_ingreso,fecha_baja,motivo_baja,estado,salario_base,empresa_id,division_id,updated_at')
+          .order('nombre_completo', { ascending: true }),
+        supabase.from('rrhh_finiquitos')
+          .select('id,empleado_id,fecha_documento,lugar,tipo_finiquito,empresa_nombre,nombre_empleado,dpi,descripcion_personal,fecha_ingreso,fecha_salida,motivo_baja,forma_pago,monto_total,monto_letras,observaciones,estado,created_at,updated_at')
+          .order('created_at', { ascending: false }),
+      ])
+      if (empleadosRes.error || finiquitosRes.error) throw new Error(empleadosRes.error?.message || finiquitosRes.error?.message || 'Error de consulta')
+      const nuevosEmpleados = (empleadosRes.data || []) as Empleado[]
+      const nuevosDocumentos = (finiquitosRes.data || []) as Finiquito[]
+      setEmpleados(nuevosEmpleados)
+      setFiniquitos(nuevosDocumentos)
+      setDatosListos(true)
+      return { empleados: nuevosEmpleados, finiquitos: nuevosDocumentos }
+    } catch (err) {
+      setMensaje(`No se pudieron actualizar los datos. Recarga antes de operar: ${err instanceof Error ? err.message : String(err)}`)
+      return null
+    } finally {
+      setLoading(false)
+    }
   }
 
   useEffect(() => {
-    cargarDatos()
+    void cargarDatos()
   }, [])
+
+  const nuevoFormulario = () => {
+    setForm(emptyForm())
+    setRevisionEmpleado(null)
+    setDocumentoOriginal(null)
+    setMensaje('')
+  }
+
+  const recargar = async () => {
+    if (enOperacion.current) return
+    nuevoFormulario()
+    await cargarDatos()
+  }
 
   const empleadosMap = useMemo(() => {
     const map = new Map<number, Empleado>()
@@ -455,6 +498,9 @@ export default function RrhhFiniquitosPage() {
 
   const seleccionarEmpleado = (empleadoId: string) => {
     const empleado = empleadosMap.get(Number(empleadoId))
+    setDocumentoOriginal(null)
+    setRevisionEmpleado(empleado?.updated_at || null)
+    setMensaje('')
     if (!empleado) {
       setForm({ ...emptyForm(), empleado_id: empleadoId })
       return
@@ -474,25 +520,10 @@ export default function RrhhFiniquitosPage() {
   }
 
   const editarFiniquito = (finiquito: Finiquito) => {
-    setForm({
-      id: finiquito.id,
-      empleado_id: String(finiquito.empleado_id),
-      fecha_documento: finiquito.fecha_documento,
-      lugar: finiquito.lugar,
-      tipo_finiquito: finiquito.tipo_finiquito,
-      empresa_nombre: finiquito.empresa_nombre,
-      nombre_empleado: finiquito.nombre_empleado,
-      dpi: finiquito.dpi || '',
-      descripcion_personal: finiquito.descripcion_personal,
-      fecha_ingreso: finiquito.fecha_ingreso,
-      fecha_salida: finiquito.fecha_salida,
-      motivo_baja: finiquito.motivo_baja,
-      forma_pago: finiquito.forma_pago,
-      monto_total: String(finiquito.monto_total || ''),
-      monto_letras: finiquito.monto_letras,
-      observaciones: finiquito.observaciones || '',
-      estado: finiquito.estado,
-    })
+    setDocumentoOriginal(finiquito)
+    setRevisionEmpleado(empleadosMap.get(finiquito.empleado_id)?.updated_at || null)
+    setForm(formularioDesdeDocumento(finiquito))
+    setMensaje(finiquito.estado === 'BORRADOR' ? '' : 'Documento guardado de solo consulta. Para corregirlo, revisa su historial antes de anularlo.')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
@@ -500,35 +531,32 @@ export default function RrhhFiniquitosPage() {
     setForm((prev) => ({ ...prev, monto_letras: quetzalesALetras(prev.monto_total) }))
   }
 
-  const imprimirFormulario = (source?: Finiquito) => {
-    const data = source
-      ? {
-          id: source.id,
-          empleado_id: String(source.empleado_id),
-          fecha_documento: source.fecha_documento,
-          lugar: source.lugar,
-          tipo_finiquito: source.tipo_finiquito,
-          empresa_nombre: source.empresa_nombre,
-          nombre_empleado: source.nombre_empleado,
-          dpi: source.dpi || '',
-          descripcion_personal: source.descripcion_personal,
-          fecha_ingreso: source.fecha_ingreso,
-          fecha_salida: source.fecha_salida,
-          motivo_baja: source.motivo_baja,
-          forma_pago: source.forma_pago,
-          monto_total: String(source.monto_total),
-          monto_letras: source.monto_letras,
-          observaciones: source.observaciones || '',
-          estado: source.estado,
-        }
-      : form
-
-    if (data.estado === 'ANULADO') {
-      setMensaje('No se puede descargar un documento anulado.')
+  const imprimirFormulario = async (source: Finiquito) => {
+    if (!datosListos || loading || enOperacion.current) return
+    if (source.estado !== 'EMITIDO') {
+      setMensaje('Solo se puede descargar el PDF de un documento emitido y guardado.')
       return
     }
-    if (!esReciboSalario(data.tipo_finiquito) && /DESPIDO/i.test(`${data.tipo_finiquito} ${data.motivo_baja}`)) {
-      setMensaje('La plantilla de finiquito total no es válida para despido. Usa RECIBO DE SALARIO POR DESPIDO solo para pagos salariales parciales, o revisa la liquidación completa antes de emitirla.')
+    enOperacion.current = true
+    let data: FormState
+    try {
+      const res = await supabase.from('rrhh_finiquitos').select('*').eq('id', source.id).single()
+      if (res.error || !res.data) throw new Error(res.error?.message || 'Documento no encontrado')
+      const actual = res.data as Finiquito
+      if (actual.estado !== 'EMITIDO' || actual.updated_at !== source.updated_at) {
+        setDatosListos(false)
+        setMensaje('El documento cambió. Actualiza los registros antes de descargar.')
+        return
+      }
+      data = formularioDesdeDocumento(actual)
+    } catch (err) {
+      setMensaje(`No se pudo verificar el documento guardado: ${err instanceof Error ? err.message : String(err)}`)
+      return
+    } finally {
+      enOperacion.current = false
+    }
+    if (!esReciboSalario(data.tipo_finiquito) && (!['RENUNCIA', 'RENUNCIA VOLUNTARIA'].includes(data.tipo_finiquito.trim().toUpperCase()) || !['RENUNCIA', 'RENUNCIA VOLUNTARIA'].includes(data.motivo_baja.trim().toUpperCase()))) {
+      setMensaje('La plantilla de finiquito total corresponde a renuncia. Revisa el tipo y motivo del documento.')
       return
     }
     if (!data.nombre_empleado || !data.fecha_ingreso || !data.fecha_salida) {
@@ -551,113 +579,137 @@ export default function RrhhFiniquitosPage() {
   }
 
   const guardarFiniquito = async () => {
+    if (enOperacion.current || !datosListos || loading || soloLectura) return
     setMensaje('')
     const empleadoId = Number(form.empleado_id)
-
-    if (!empleadoId) {
-      setMensaje('Selecciona un empleado.')
+    if (!empleadoId || !revisionEmpleado) {
+      setMensaje('Selecciona un empleado actualizado.')
       return
     }
-
-    if (!form.fecha_ingreso || !form.fecha_salida) {
-      setMensaje('Fecha de ingreso y fecha de salida son obligatorias.')
+    if (form.id && (!documentoOriginal || documentoOriginal.id !== form.id || documentoOriginal.empleado_id !== empleadoId)) {
+      setMensaje('Vuelve a seleccionar el borrador guardado.')
       return
     }
-
-    if (!form.monto_total.trim() || !Number.isFinite(Number(form.monto_total)) || Number(form.monto_total) < 0 || form.fecha_salida < form.fecha_ingreso) {
-      setMensaje('Completa un monto válido y revisa las fechas.')
+    const hoy = todayISO()
+    if (!form.fecha_ingreso || !form.fecha_salida || !form.fecha_documento || form.fecha_salida < form.fecha_ingreso || form.fecha_documento < form.fecha_salida || form.fecha_documento > hoy) {
+      setMensaje('Revisa las fechas de ingreso, salida y documento. No pueden ser futuras.')
       return
     }
-
-    if (!form.id && finiquitos.some(f => f.empleado_id === empleadoId && f.estado !== 'ANULADO' && f.fecha_salida === form.fecha_salida)) {
-      setMensaje('Ya existe un documento para esta fecha de salida. Usa Editar en el registro existente.')
+    const monto = Number(form.monto_total)
+    const recibo = esReciboSalario(form.tipo_finiquito)
+    if (!form.monto_total.trim() || !Number.isFinite(monto) || monto < 0 || monto > 100000000 || Math.abs(monto * 100 - Math.round(monto * 100)) > 0.000001 || (recibo && monto <= 0)) {
+      setMensaje('Ingresa un monto válido con hasta dos decimales. Un recibo salarial requiere un monto positivo.')
       return
     }
-    setSaving(true)
-
-    const sessionRes = await supabase.auth.getUser()
-    const userId = sessionRes.data.user?.id || null
-    const userEmail = sessionRes.data.user?.email || 'usuario'
-    const montoLetras = form.monto_letras.trim() || quetzalesALetras(form.monto_total)
-
+    if (form.estado === 'ANULADO') {
+      setMensaje('Utiliza la acción Anular del documento registrado.')
+      return
+    }
+    const tipo = form.tipo_finiquito.trim().toUpperCase()
+    const motivo = form.motivo_baja.trim().toUpperCase()
+    if (!recibo && (!['RENUNCIA', 'RENUNCIA VOLUNTARIA'].includes(tipo) || !['RENUNCIA', 'RENUNCIA VOLUNTARIA'].includes(motivo))) {
+      setMensaje('La plantilla de finiquito total corresponde a renuncia. Revisa el tipo y motivo.')
+      return
+    }
     const payload = {
       empleado_id: empleadoId,
       fecha_documento: form.fecha_documento,
-      lugar: form.lugar.trim() || 'GUATEMALA',
-      tipo_finiquito: form.tipo_finiquito.trim().toUpperCase() || 'RENUNCIA VOLUNTARIA',
-      empresa_nombre: form.empresa_nombre.trim() || 'AGROINDUSTRIAS RYB SA',
+      lugar: form.lugar.trim(),
+      tipo_finiquito: tipo,
+      empresa_nombre: form.empresa_nombre.trim(),
       nombre_empleado: form.nombre_empleado.trim(),
       dpi: form.dpi.trim() || null,
-      descripcion_personal: form.descripcion_personal.trim() || 'guatemalteco(a), mayor de edad',
+      descripcion_personal: form.descripcion_personal.trim(),
       fecha_ingreso: form.fecha_ingreso,
       fecha_salida: form.fecha_salida,
-      motivo_baja: form.motivo_baja.trim().toUpperCase() || 'RENUNCIA VOLUNTARIA',
-      forma_pago: form.forma_pago.trim() || 'dinero en efectivo',
-      monto_total: toNum(form.monto_total),
-      monto_letras: montoLetras,
+      motivo_baja: motivo,
+      forma_pago: form.forma_pago.trim(),
+      monto_total: monto,
+      monto_letras: form.monto_letras.trim() || quetzalesALetras(monto),
       observaciones: form.observaciones.trim() || null,
       estado: form.estado,
-      user_id: userId,
-      editado_por: userEmail,
-      editado_en: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
     }
-
-    const guardarRes = form.id
-      ? await supabase.from('rrhh_finiquitos').update(payload).eq('id', form.id).select('id').single()
-      : await supabase.from('rrhh_finiquitos').insert(payload).select('id').single()
-
-    if (guardarRes.error) {
-      setMensaje(`Error guardando finiquito: ${guardarRes.error.message}`)
-      setSaving(false)
-      return
-    }
-
-    setForm(prev => ({ ...prev, id: Number(guardarRes.data.id) }))
-    let observacionAuditoria = 'Finiquito guardado como borrador; el estado del empleado no cambió.'
-    let mensajeFinal = 'Finiquito guardado como borrador. El empleado mantiene su estado actual.'
-
-    if (esReciboSalario(payload.tipo_finiquito)) {
-      observacionAuditoria = 'Recibo de salario guardado; no modifica la baja ni confirma un pago.'
-      mensajeFinal = 'Recibo de salario guardado. No acredita pago hasta la recepción efectiva.'
-    } else if (form.estado === 'EMITIDO' || form.estado === 'ANULADO') {
-      const empleadoUpdate = await supabase
-        .from('rrhh_empleados')
-        .update({
-          estado: form.estado === 'ANULADO' ? 'ACTIVO' : 'BAJA',
-          fecha_baja: form.estado === 'ANULADO' ? null : form.fecha_salida,
-          motivo_baja: form.estado === 'ANULADO' ? null : payload.motivo_baja,
-          editado_por: userEmail,
-          editado_en: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', empleadoId)
-
-      if (empleadoUpdate.error) {
-        setMensaje(`Finiquito guardado, pero no se pudo actualizar el estado del empleado: ${empleadoUpdate.error.message}`)
-        setSaving(false)
-        await cargarDatos()
+    if (form.estado === 'EMITIDO' && !window.confirm(recibo
+      ? '¿Emitir este recibo salarial? No modifica el estado laboral ni confirma un pago.'
+      : '¿Emitir el finiquito total por renuncia? Se registrará la baja si corresponde. El documento deberá firmarse únicamente cuando se hayan pagado los conceptos que declara. La emisión no confirma un pago.')) return
+    enOperacion.current = true
+    setSaving(true)
+    try {
+      const res = await supabase.rpc('rrhh_guardar_finiquito_operativo', {
+        p_id: form.id,
+        p_revision: documentoOriginal?.updated_at || null,
+        p_empleado_revision: revisionEmpleado,
+        p_datos: payload,
+        p_motivo_anulacion: null,
+      })
+      if (res.error) throw new Error(res.error.message)
+      const id = Number(res.data?.id)
+      if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Respuesta sin identificador verificable. Actualiza antes de repetir.')
+      setEstadoFiltro('TODOS')
+      const datos = await cargarDatos()
+      const guardado = datos?.finiquitos.find(d => d.id === id)
+      if (!guardado || !datos) {
+        setDatosListos(false)
+        setMensaje('El servidor confirmó el guardado, pero no se pudo recuperar el documento. Actualiza los registros; no repitas el guardado.')
         return
       }
-
-      observacionAuditoria = form.estado === 'ANULADO' ? 'Finiquito anulado; empleado reactivado.' : 'Finiquito emitido; empleado marcado como BAJA.'
-      mensajeFinal = form.estado === 'ANULADO' ? 'Finiquito guardado como anulado y empleado reactivado.' : 'Finiquito guardado y empleado marcado como baja.'
+      setDocumentoOriginal(guardado)
+      setRevisionEmpleado(datos.empleados.find(e => e.id === guardado.empleado_id)?.updated_at || null)
+      setForm(formularioDesdeDocumento(guardado))
+      setMensaje(guardado.estado === 'BORRADOR' ? 'Borrador guardado. El estado laboral no cambió.' : recibo ? 'Recibo emitido. No confirma pago ni modifica el estado laboral.' : 'Finiquito emitido y estado laboral verificado. La emisión no confirma un pago.')
+    } catch (err) {
+      setDatosListos(false)
+      setMensaje(`No se pudo confirmar el guardado: ${err instanceof Error ? err.message : String(err)}. Actualiza antes de intentar nuevamente.`)
+    } finally {
+      setSaving(false)
+      enOperacion.current = false
     }
+  }
 
-    await supabase.from('rrhh_auditoria').insert({
-      tabla: 'rrhh_finiquitos',
-      accion: form.id ? 'EDITAR_FINIQUITO' : 'CREAR_FINIQUITO',
-      registro_id: String(guardarRes.data?.id || form.id || ''),
-      empleado_id: empleadoId,
-      usuario_id: userId,
-      usuario_email: userEmail,
-      detalle: payload,
-      observaciones: observacionAuditoria,
-    })
-
-    setMensaje(mensajeFinal)
-    setSaving(false)
-    await cargarDatos()
+  const anularDocumento = async (doc: Finiquito) => {
+    if (!datosListos || loading || enOperacion.current || doc.estado === 'ANULADO') return
+    const empleado = empleadosMap.get(doc.empleado_id)
+    if (!empleado?.updated_at || !doc.updated_at) {
+      setMensaje('No se pudo verificar la revisión. Actualiza los registros.')
+      return
+    }
+    const motivo = window.prompt(`Motivo para anular el documento #${doc.id}. La anulación no reactiva al empleado ni revierte pagos reales.`)
+    if (motivo === null) return
+    if (!motivo.trim() || motivo.trim().length > 1000) {
+      setMensaje('Indica un motivo de anulación de 1 a 1000 caracteres.')
+      return
+    }
+    if (!window.confirm(`¿Anular el documento #${doc.id}? Se conservará el historial y no se reactivará al empleado.`)) return
+    enOperacion.current = true
+    setSaving(true)
+    try {
+      const res = await supabase.rpc('rrhh_guardar_finiquito_operativo', {
+        p_id: doc.id,
+        p_revision: doc.updated_at,
+        p_empleado_revision: empleado.updated_at,
+        p_datos: { empleado_id: doc.empleado_id, estado: 'ANULADO' },
+        p_motivo_anulacion: motivo.trim(),
+      })
+      if (res.error) throw new Error(res.error.message)
+      if (Number(res.data?.id) !== doc.id || res.data?.estado !== 'ANULADO') throw new Error('No se pudo verificar la anulación.')
+      const datos = await cargarDatos()
+      if (!datos) return
+      if (form.id === doc.id) {
+        const guardado = datos.finiquitos.find(d => d.id === doc.id)
+        if (guardado) {
+          setDocumentoOriginal(guardado)
+          setForm(formularioDesdeDocumento(guardado))
+          setRevisionEmpleado(datos.empleados.find(e => e.id === guardado.empleado_id)?.updated_at || null)
+        } else nuevoFormulario()
+      }
+      setMensaje(`Documento #${doc.id} anulado. Se conserva el historial; el estado laboral y los pagos no se modificaron.`)
+    } catch (err) {
+      setDatosListos(false)
+      setMensaje(`No se pudo confirmar la anulación: ${err instanceof Error ? err.message : String(err)}. Actualiza antes de intentar nuevamente.`)
+    } finally {
+      setSaving(false)
+      enOperacion.current = false
+    }
   }
 
   return (
@@ -685,18 +737,21 @@ export default function RrhhFiniquitosPage() {
             <h2 className="font-semibold">Datos del finiquito</h2>
             <button
               type="button"
-              onClick={() => setForm(emptyForm())}
+              onClick={nuevoFormulario}
+              disabled={saving || loading || !datosListos}
               className="px-3 py-2 rounded bg-slate-200 hover:bg-slate-300 text-sm"
             >
               Nuevo
             </button>
           </div>
 
-          <div className="grid gap-3 md:grid-cols-2">
+          {soloLectura && <p className="text-sm text-slate-600 mb-3">Documento #{documentoOriginal?.id} de solo consulta.</p>}
+          <fieldset disabled={soloLectura || saving || loading || !datosListos} className="grid gap-3 md:grid-cols-2 disabled:opacity-80">
             <label className="text-sm">
               Empleado
               <select
                 value={form.empleado_id}
+                disabled={form.id !== null}
                 onChange={(e) => seleccionarEmpleado(e.target.value)}
                 className="w-full border rounded p-2 mt-1"
               >
@@ -718,7 +773,7 @@ export default function RrhhFiniquitosPage() {
               >
                 <option value="BORRADOR">Borrador</option>
                 <option value="EMITIDO">Emitido</option>
-                <option value="ANULADO">Anulado</option>
+                {form.estado === 'ANULADO' && <option value="ANULADO">Anulado</option>}
               </select>
             </label>
 
@@ -726,6 +781,7 @@ export default function RrhhFiniquitosPage() {
               Nombre empleado
               <input
                 value={form.nombre_empleado}
+                readOnly
                 onChange={(e) => setForm({ ...form, nombre_empleado: e.target.value })}
                 className="w-full border rounded p-2 mt-1"
               />
@@ -782,6 +838,7 @@ export default function RrhhFiniquitosPage() {
               <input
                 type="date"
                 value={form.fecha_ingreso}
+                readOnly
                 onChange={(e) => setForm({ ...form, fecha_ingreso: e.target.value })}
                 className="w-full border rounded p-2 mt-1"
               />
@@ -830,7 +887,7 @@ export default function RrhhFiniquitosPage() {
                 type="number"
                 step="0.01"
                 value={form.monto_total}
-                onChange={(e) => setForm({ ...form, monto_total: e.target.value })}
+                onChange={(e) => setForm({ ...form, monto_total: e.target.value, monto_letras: '' })}
                 className="w-full border rounded p-2 mt-1"
               />
             </label>
@@ -862,33 +919,37 @@ export default function RrhhFiniquitosPage() {
                 className="w-full border rounded p-2 mt-1 min-h-20"
               />
             </label>
-          </div>
+          </fieldset>
 
           <div className="flex flex-wrap gap-3 mt-4">
             <button
               type="button"
               onClick={guardarFiniquito}
-              disabled={saving}
+              disabled={saving || loading || !datosListos || soloLectura || !revisionEmpleado}
               className="px-4 py-2 rounded bg-emerald-600 text-white hover:bg-emerald-700 disabled:bg-slate-400"
             >
-              {saving ? 'Guardando...' : 'Guardar y actualizar empleado'}
+              {saving ? 'Guardando...' : form.estado === 'EMITIDO' ? 'Emitir y guardar' : 'Guardar borrador'}
             </button>
             <button
               type="button"
-              onClick={() => imprimirFormulario()}
-              className="px-4 py-2 rounded bg-blue-600 text-white hover:bg-blue-700"
+              onClick={() => documentoOriginal && void imprimirFormulario(documentoOriginal)}
+              disabled={saving || loading || !datosListos || documentoOriginal?.estado !== 'EMITIDO'}
+              className="px-4 py-2 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:bg-slate-400"
             >
               Descargar PDF
             </button>
           </div>
 
           <p className="text-xs text-slate-600 mt-3">
-            Al guardar un finiquito emitido, el empleado pasa a estado BAJA. Usa RECIBO DE SALARIO POR RENUNCIA o RECIBO DE SALARIO POR DESPIDO si el pago solo cubre salarios. El recibo no liquida prestaciones ni confirma por sí solo un pago.
+            Un borrador no cambia el estado laboral. Emitir un finiquito total por renuncia registra la baja si corresponde. Los recibos salariales no cambian el estado laboral. La emisión y la descarga no confirman un pago; el PDF solo se descarga de documentos emitidos y guardados. Anular un documento no reactiva al empleado.
           </p>
         </section>
 
         <section className="border rounded-lg p-4 bg-white shadow-sm">
-          <h2 className="font-semibold mb-3">Buscar empleados y finiquitos</h2>
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <h2 className="font-semibold">Buscar empleados y finiquitos</h2>
+            <button type="button" onClick={recargar} disabled={loading || saving} className="px-3 py-2 rounded bg-blue-600 text-white disabled:bg-slate-400 text-sm">Actualizar</button>
+          </div>
           <div className="grid gap-3 md:grid-cols-[1fr_180px] mb-4">
             <input
               value={busqueda}
@@ -927,6 +988,7 @@ export default function RrhhFiniquitosPage() {
                       <button
                         type="button"
                         onClick={() => seleccionarEmpleado(String(empleado.id))}
+                        disabled={saving || loading || !datosListos}
                         className="px-2 py-1 rounded bg-slate-700 text-white"
                       >
                         Seleccionar
@@ -969,17 +1031,24 @@ export default function RrhhFiniquitosPage() {
                         <button
                           type="button"
                           onClick={() => editarFiniquito(finiquito)}
+                          disabled={saving || loading || !datosListos}
                           className="px-2 py-1 rounded bg-slate-700 text-white"
                         >
-                          Editar
+                          {finiquito.estado === 'BORRADOR' ? 'Editar' : 'Ver'}
                         </button>
                         <button
                           type="button"
-                          onClick={() => imprimirFormulario(finiquito)}
-                          className="px-2 py-1 rounded bg-blue-600 text-white"
+                          onClick={() => void imprimirFormulario(finiquito)}
+                          disabled={saving || loading || !datosListos || finiquito.estado !== 'EMITIDO'}
+                          className="px-2 py-1 rounded bg-blue-600 text-white disabled:bg-slate-400"
                         >
                           PDF
                         </button>
+                        {finiquito.estado !== 'ANULADO' && (
+                          <button type="button" onClick={() => void anularDocumento(finiquito)} disabled={saving || loading || !datosListos} className="px-2 py-1 rounded bg-red-600 text-white disabled:bg-slate-400">
+                            Anular
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
